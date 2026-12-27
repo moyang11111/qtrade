@@ -46,10 +46,9 @@ import numpy as np
 import factors as factors_mod
 
 # ---- 本地仿真盘引擎（a-share-skill, MIT）----
-from paper_trading.engine import PaperTradingEngine
 from paper_trading.automation import AutoPaperCoordinator
 from paper_trading.clock import TradingClock
-from paper_trading.market_data import MarketDataProvider, infer_limit_prices
+from paper_trading.market_data import infer_limit_prices
 from qtrade_adapters.deepseek_harness.market_data import (
     MIN_HISTORY_ROWS,
     MainboardMarketDataAdapter,
@@ -2812,6 +2811,9 @@ def read_update_status(path: Path | None = None) -> dict:
     if isinstance(pipeline_progress, dict):
         result["pipeline_progress"] = update_runtime._safe_manual_progress(pipeline_progress)
     result["stock_progress"] = update_runtime._safe_stock_progress(payload.get("stock_progress"))
+    cloud_progress = update_runtime._safe_cloud_progress(payload.get("cloud_progress"))
+    if cloud_progress is not None:
+        result["cloud_progress"] = cloud_progress
     result["data_quality"] = update_runtime._safe_data_quality(payload.get("data_quality"))
     return result
 
@@ -2841,7 +2843,7 @@ def get_manual_update_controller():
             user_data_dir=USER_DATA_DIR,
             mode="full_pipeline",
             run_fn=github_market_snapshot.run_cloud_first,
-            on_success=None,
+            on_success=_archive_studio_close,
             prepare_fn=snapshot_pipeline.prepare_snapshot_candidate,
             activate_fn=snapshot_pipeline.prepare_snapshot_candidate,
             commit_fn=_commit_snapshot_pipeline,
@@ -3078,6 +3080,7 @@ def _safe_manual_update_payload(payload) -> dict:
         payload.get("pipeline_progress", payload.get("progress"))
     )
     result["stock_progress"] = update_runtime._safe_stock_progress(payload.get("stock_progress"))
+    result["cloud_progress"] = update_runtime._safe_cloud_progress(payload.get("cloud_progress"))
     result["data_quality"] = update_runtime._safe_data_quality(payload.get("data_quality"))
     for key in ("current_complete_date", "current_portal_date"):
         value = payload.get(key)
@@ -3678,7 +3681,19 @@ class APIHandler(SimpleHTTPRequestHandler):
             payload = get_manual_update_controller().status()
         except Exception:
             payload = {"state": "idle", "reason": "status_unavailable"}
-        self._manual_json(_safe_manual_update_payload(payload))
+        result = _safe_manual_update_payload(payload)
+        # The live, verified snapshot remains usable while the next run is
+        # resolving its target date, and even if the new run fails.
+        active = getattr(SERVICE, "active_pipeline", None)
+        if active is not None:
+            current = update_runtime._safe_date_text(active.manifest.get("target_date"))
+            if current:
+                result["current_complete_date"] = current
+                result["current_portal_date"] = current
+        result["cloud_configured"] = bool(
+            os.environ.get("QTRADE_DATA_GITHUB_REPO") and os.environ.get("QTRADE_DATA_GITHUB_TOKEN")
+        )
+        self._manual_json(result)
 
     def _manual_method_not_allowed(self, message="method is not supported"):
         return self._manual_json(
@@ -4474,6 +4489,89 @@ def _maybe_auto_update():
     )
 
 
+def _archive_studio_close(status):
+    if (status.get("state") == "success" and USER_DATA_DIR and SERVICE
+            and os.environ.get("QTRADE_LEGACY_UI") != "1"):
+        try:
+            StudioHandler.studio.run(SERVICE, USER_DATA_DIR, {})
+        except Exception:
+            # A failed journal write must not roll back verified market data.
+            import logging
+            logging.exception("Daily ranking archive failed. Retry on next studio read.")
+    return True
+
+
+class StudioHandler(APIHandler):
+    """Expose only market data, updates and factor research in the desktop UI."""
+    from qtrade_factors.studio import Studio
+    studio = Studio()
+
+    def do_GET(self):
+        path = urllib.parse.urlsplit(self.path).path
+        if path in ("/", "/index.html", "/studio.html", "/js/studio.js", "/js/workbench.js", "/js/review.js", "/css/studio.css",
+                    "/vendor/lightweight-charts-4.2.1.js"):
+            self.path = "/studio.html" if path in ("/", "/index.html") else path
+            self._nocache = True
+            return SimpleHTTPRequestHandler.do_GET(self)
+        if path in ("/api/health", "/api/symbols", "/api/update/status", UPDATE_RUN_STATUS_PATH) or path.startswith("/api/kline/"):
+            return super().do_GET()
+        self.send_error(404)
+
+    def do_POST(self):
+        if self.path not in ("/api/studio", UPDATE_RUN_PATH, UPDATE_RUN_STOP_PATH):
+            return self.send_error(404)
+        host = self.headers.get("Host")
+        if host not in {f"{h}:{self.server.server_port}" for h in ("127.0.0.1", "localhost")} or (
+            self.headers.get("Origin") not in (None, f"http://{host}")
+        ):
+            return self.send_error(403)
+        if self.path != "/api/studio":
+            return super().do_POST()
+        body = self._read_factor_body()
+        if body is None:
+            return
+        try:
+            result = self.studio.run(SERVICE, USER_DATA_DIR, body)
+        except ValueError as exc:
+            return self._manual_json({"message": str(exc)}, status=400)
+        except Exception:
+            import traceback
+            traceback.print_exc()
+            return self._manual_json({"message": "读取行情失败，请检查快照或更新数据"}, status=500)
+        self._manual_json(result)
+
+    def do_PUT(self):
+        self.send_error(405)
+
+    do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = do_PUT
+
+
+def _start_legacy_services():
+    # 自动带上底座 HARNESS(3081)
+    _ensure_base_harness()
+
+    # 初始化
+    global AI_PAPER, AUTO_PAPER
+    AI_PAPER = AiPaperTrader()
+    AUTO_PAPER = EngineAutoPaperTrader(state_dir=UPDATE_STATUS_PATH.parent / "paper_trading")
+
+    # 自动模拟盘：后台线程定时按独立信号引擎自动买卖
+    def _auto_paper_loop():
+        time.sleep(3)  # 等待服务就绪
+        while True:
+            try:
+                AUTO_PAPER.cycle(SERVICE)
+            except Exception as e:
+                AUTO_PAPER.state["last_error"] = str(e)
+            time.sleep(AutoPaperTrader.CYCLE_SECONDS)
+
+    threading.Thread(target=_auto_paper_loop, daemon=True, name="auto-paper").start()
+    st = AUTO_PAPER.status()
+    print(f"⚙️  自动模拟盘: {'运行中' if st['running'] else '已暂停'}"
+          f" | 总资产 ¥{st['total']:,.0f} | 持仓 {st['position_count']}/{st['max_positions']}"
+          f" | 轮询 {AutoPaperTrader.CYCLE_SECONDS}s")
+
+
 def main():
     global SERVICE, STATIC_DIR, FACTOR_LIBRARY, FACTOR_LIBRARY_FILE, USER_DATA_DIR
 
@@ -4513,9 +4611,11 @@ def main():
     configure_update_state_dir(args.state_dir)
     USER_DATA_DIR = Path(args.user_data_dir).expanduser().resolve() if args.user_data_dir else None
     data_dir = find_data_dir(args.data_dir)
-    live = not args.csv_only
+    legacy = os.environ.get("QTRADE_LEGACY_UI") == "1"
+    live = legacy and not args.csv_only
     FACTOR_LIBRARY_FILE = resolve_factor_library_path(args.factor_library_file)
-    FACTOR_LIBRARY = FactorLibrary(FACTOR_LIBRARY_FILE, qtrade_base_bridge.base_dir())
+    if legacy:
+        FACTOR_LIBRARY = FactorLibrary(FACTOR_LIBRARY_FILE, qtrade_base_bridge.base_dir())
 
     # 后台服务模式：已有实例在跑就直接退出，防止重复进程
     if args.single_instance and port_in_use(args.port):
@@ -4526,36 +4626,16 @@ def main():
         data_dir,
         live=live,
         portal_state_dir=UPDATE_STATUS_PATH.parent,
-        portal_user_data_dir=args.user_data_dir,
+        portal_user_data_dir=USER_DATA_DIR,
     )
     symbols = SERVICE.scan()
 
-    # 自动带上底座 HARNESS(3081)
-    _ensure_base_harness()
-
-    # 自动增量更新（全量回填完成后才启动，一天最多一次）
-    _maybe_auto_update()
-
-    # 初始化
-    global AI_PAPER, AUTO_PAPER
-    AI_PAPER = AiPaperTrader()
-    AUTO_PAPER = EngineAutoPaperTrader(state_dir=UPDATE_STATUS_PATH.parent / "paper_trading")
-
-    # 自动模拟盘：后台线程定时按独立信号引擎自动买卖
-    def _auto_paper_loop():
-        time.sleep(3)  # 等待服务就绪
-        while True:
-            try:
-                AUTO_PAPER.cycle(SERVICE)
-            except Exception as e:
-                AUTO_PAPER.state["last_error"] = str(e)
-            time.sleep(AutoPaperTrader.CYCLE_SECONDS)
-
-    threading.Thread(target=_auto_paper_loop, daemon=True, name="auto-paper").start()
-    st = AUTO_PAPER.status()
-    print(f"⚙️  自动模拟盘: {'运行中' if st['running'] else '已暂停'}"
-          f" | 总资产 ¥{st['total']:,.0f} | 持仓 {st['position_count']}/{st['max_positions']}"
-          f" | 轮询 {AutoPaperTrader.CYCLE_SECONDS}s")
+    sync_stop = threading.Event()
+    if legacy:
+        _maybe_auto_update()
+        _start_legacy_services()
+    elif not os.environ.get("QTRADE_NO_AUTOUPDATE"):
+        update_runtime.start_studio_sync(get_manual_update_controller(), sync_stop)
     # 实时模式探测
     if live:
         if TencentLiveSource.available():
@@ -4576,7 +4656,7 @@ def main():
             port += 1
             continue
         try:
-            server = ThreadingHTTPServer(("127.0.0.1", port), APIHandler)
+            server = ThreadingHTTPServer(("127.0.0.1", port), APIHandler if legacy else StudioHandler)
             break
         except OSError:
             port += 1
@@ -4606,6 +4686,7 @@ def main():
     finally:
         if DEEPSEEK_CHAT_SERVICE is not None:
             DEEPSEEK_CHAT_SERVICE.close()
+        sync_stop.set()
         if MANUAL_UPDATE_CONTROLLER is not None:
             MANUAL_UPDATE_CONTROLLER.stop()
         update_runtime.stop_auto_update()

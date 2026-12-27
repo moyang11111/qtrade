@@ -41,6 +41,7 @@
     'update_failed',
   ]);
   const MANUAL_UPDATE_OUTPUTS = ['portal', 'factors', 'decision', 'sync'];
+  const STAGES = { portal: '获取门户数据', factors: '计算因子', decision: '生成决策', sync: '同步验证' };
   const NAVIGATION_PAGES = new Set([
     'market', 'portal', 'pitch', 'factorboard', 'probability', 'factors', 'autopaper',
   ]);
@@ -130,6 +131,7 @@
       pollTimer: null,
       pollDeadline: 0,
       pollToken: 0,
+      lastRead: 0,
     },
   };
   const chatState = {
@@ -341,13 +343,34 @@
       bar.hidden = true;
       bar.dataset.state = '';
     };
-    if (!payload || payload.reason === 'status_unavailable') {
+    if (payload?.state === 'idle') {
+      hideBar();
+      setText('等待启动更新。');
+      return;
+    }
+    if (!payload || (payload.reason === 'status_unavailable' && payload.state !== 'running')) {
       hideBar();
       setText('进度暂不可用，请稍后刷新。', 'error');
       return;
     }
 
     const stateValue = payload.state;
+    const cloud = payload.cloud_progress;
+    if (stateValue === 'running' && cloud) {
+      if (cloud.phase === 'downloading') {
+        const percent = Math.floor(100 * cloud.completed / cloud.total);
+        const mib = bytes => (bytes / 1048576).toFixed(1);
+        bar.hidden = false;
+        bar.max = 100;
+        bar.value = percent;
+        bar.dataset.state = '';
+        setText(`正在下载云端快照 · ${mib(cloud.completed)} / ${mib(cloud.total)} MiB（${percent}%）`);
+      } else {
+        hideBar();
+        setText(cloud.phase === 'checking' ? '正在检查云端快照日期…' : '正在校验行情、因子和决策…');
+      }
+      return;
+    }
     const stocks = payload.stock_progress || {};
     const completed = Number.isInteger(stocks.completed) ? stocks.completed : null;
     const total = Number.isInteger(stocks.total) ? stocks.total : null;
@@ -356,8 +379,7 @@
     const quality = payload.data_quality || {};
     const outputs = payload.outputs || {};
     const pipeline = payload.pipeline_progress || {};
-    const steps = { portal: '获取门户数据', factors: '计算因子', decision: '生成决策', sync: '同步验证' };
-    const stage = steps[pipeline.current] || null;
+    const stage = STAGES[pipeline.current] || null;
     const acquisitionComplete = outputs.portal === true || stateValue === 'portal_success'
       || stateValue === 'success';
     const lastUpdate = payload.heartbeat_at ? Date.parse(payload.heartbeat_at) : NaN;
@@ -376,28 +398,35 @@
       else if (stateValue === 'accepted') setText('任务已接收，正在准备获取范围。', '');
       else if (['failure', 'timed_out', 'aborted'].includes(stateValue)) {
         setText('数据获取未完成，请查看任务状态。', 'error');
-      } else setText('等待数据获取进度。', '');
+      } else setText(stage ? `正在${stage}…${staleText}` : '正在准备更新，等待数据获取进度。', '');
       return;
     }
 
-    const percent = Math.max(0, Math.min(100, Math.floor((completed / total) * 100)));
+    const excluded = Number.isInteger(quality.excluded) ? quality.excluded : 0;
+    // Exclusions are processed symbols, but never count them as usable bars.
+    const processed = pending !== null && pending <= total - completed
+      ? total - pending : Math.min(total, completed + (failed || 0) + excluded);
+    const percent = Math.floor(processed / total * 100);
     bar.hidden = false;
     bar.max = 100;
     bar.value = percent;
     const errorState = ['failure', 'aborted', 'timed_out'].includes(stateValue);
     const viewState = errorState ? 'error' : stale ? 'stale' : stateValue === 'success' ? 'good' : '';
     bar.dataset.state = viewState;
-    const countText = `${completed}/${total}（${percent}%）`;
+    const countText = `${processed}/${total}（${percent}%）`;
     const detail = [
+      processed !== completed ? `可用 ${completed}` : null,
       failed > 0 ? `失败 ${failed}` : null,
       pending > 0 ? `待处理 ${pending}` : null,
       Number.isInteger(quality.excluded) && quality.excluded > 0 ? `排除 ${quality.excluded}` : null,
     ].filter(Boolean).join(' · ');
     let label;
     if (stateValue === 'success') {
-      label = `全部更新成功 · 数据获取 ${countText}`;
+      label = cloud?.phase === 'ready'
+        ? `全部更新成功 · 云端快照已核验 · ${completed} 只`
+        : `全部更新成功 · 数据获取 ${countText}`;
     } else if (acquisitionComplete) {
-      label = `数据获取阶段完成 · 可用 ${countText}${stage ? ` · 当前阶段：${stage}` : ''}`;
+      label = `数据获取阶段完成 · 已处理 ${countText}${stage ? ` · 当前阶段：${stage}` : ''}`;
     } else if (errorState) {
       label = `数据获取中断 · ${countText}`;
     } else {
@@ -414,7 +443,13 @@
     const tradeDate = safeDate(payload.trade_date);
     const freshness = asObject(payload.freshness) || {};
     const retry = asObject(payload.retry) || {};
+    const cloud = asObject(payload.cloud_progress);
+    const validCloud = cloud && ['checking', 'downloading', 'verifying', 'ready'].includes(cloud.phase)
+      && Number.isInteger(cloud.total) && Number.isInteger(cloud.completed)
+      && cloud.completed >= 0 && cloud.completed <= cloud.total && cloud.total <= 268435456
+      && (cloud.phase === 'downloading') === (cloud.total > 0);
     const clean = {
+      cloud_progress: validCloud ? { phase: cloud.phase, completed: cloud.completed, total: cloud.total } : null,
       state: stateValue,
       trade_date: tradeDate === '未确认' ? null : tradeDate,
       started_at: typeof payload.started_at === 'string'
@@ -971,6 +1006,15 @@
 
   function renderManualUpdate(result) {
     if (!els.manualUpdateStatus || !els.manualUpdate) return;
+    const last = state.manual.value;
+    if ((!result?.ok || !MANUAL_UPDATE_STATES.has(result.value?.state)
+        || (result.value.state === 'idle' && result.value.reason === 'status_unavailable'))
+        && ['accepted', 'running'].includes(last?.state)) {
+      els.manualUpdate.disabled = true;
+      els.manualUpdateStatus.textContent = '连接暂时中断，保留上次进度，正在重新读取…';
+      els.manualUpdateStatus.dataset.state = 'warn';
+      return;
+    }
     if (!result || !result.ok) {
       state.manual.value = null;
       els.manualUpdate.disabled = true;
@@ -992,6 +1036,15 @@
       return;
     }
     const payload = safeManualPayload(result.value);
+    if (els.manualUpdateHint && typeof result.value.cloud_configured === 'boolean') {
+      els.manualUpdateHint.textContent = result.value.cloud_configured
+        ? '优先读取同一交易日的 GitHub 快照，未发布或下载失败时转为本地采集。'
+        : '本地采集 · 尚未配置 GitHub 快照读取。更新只处理研究数据，不会交易。';
+    }
+    if (['accepted', 'running'].includes(payload.state)) {
+      payload.current_complete_date ||= last?.current_complete_date;
+      payload.current_portal_date ||= last?.current_portal_date;
+    }
     state.manual.value = payload;
     // A manual run is refused while another update already owns the lease (a
     // scheduled or earlier long run).  Surface that live update's real
@@ -1008,7 +1061,8 @@
     if (els.currentTargetDate) els.currentTargetDate.textContent = payload.trade_date || '未确认';
     const manualReasonText = live
       ? `已有一轮更新在运行（目标日 ${live.trade_date || '待确认'}），上方进度区显示的是它的实时进度。`
-      : manualReasonLabel(payload.reason);
+      : stateValue === 'idle' && payload.reason === 'status_unavailable'
+        ? '等待启动。15:30 后可更新当日收盘数据。' : manualReasonLabel(payload.reason);
     els.manualUpdateStatus.textContent = `状态：${manualStateLabel(stateValue)} · 当前完整数据：${payload.current_complete_date || '未确认'} · 门户快照：${payload.current_portal_date || '未确认'} · 本次目标：${payload.trade_date || '解析中'} · ${manualReasonText}`;
     els.manualUpdateStatus.dataset.state = ['success', 'portal_success'].includes(stateValue) ? 'good'
       : ['failure', 'aborted', 'timed_out'].includes(stateValue) ? 'error' : '';
@@ -1028,16 +1082,27 @@
       const progress = progressPayload.pipeline_progress || {};
       const stocks = progressPayload.stock_progress || {};
       const shown = (value) => Number.isInteger(value) ? String(value) : '未确认';
-      const current = progress.current ? ` · 当前步骤：${progress.current}` : '';
+      const current = STAGES[progress.current] ? ` · ${STAGES[progress.current]}` : '';
       const elapsed = Number.isFinite(progressPayload.elapsed_seconds)
         ? ` · 已用 ${Math.floor(progressPayload.elapsed_seconds)} 秒` : '';
-      els.manualUpdateProgress.textContent =
-        `流水线：${shown(progress.completed)}/${shown(progress.total)}${current} · 股票：${shown(stocks.completed)}/${shown(stocks.total)}，失败 ${shown(stocks.failed)}，待处理 ${shown(stocks.pending)}${elapsed}`;
+      els.manualUpdateProgress.textContent = progressPayload.cloud_progress && active
+        ? `GitHub 行情快照${elapsed}`
+        : `已完成 ${shown(progress.completed)}/${shown(progress.total)} 个阶段${current} · 可用股票 ${shown(stocks.completed)}/${shown(stocks.total)}${elapsed}`;
     }
     if (els.manualUpdateQuality) {
       const quality = progressPayload.data_quality || {};
-      const shown = (value) => Number.isInteger(value) ? String(value) : '未确认';
-      els.manualUpdateQuality.textContent = `数据质量：历史满足 ${shown(quality.history_sufficient)} · 排除 ${shown(quality.excluded)}（本地无历史 ${shown(quality.cache_missing)}、本地历史不足 ${shown(quality.cache_insufficient_history)}、风险警示 ${shown(quality.risk_warning)}、目标日缺失 ${shown(quality.target_date_missing)}）· 停牌 ${shown(quality.suspended)} · 抓取失败 ${shown(quality.fetch_failed)} · 未知 ${shown(quality.unknown)}`;
+      const labels = {
+        history_sufficient: '历史满足', excluded: '排除', cache_missing: '本地无历史',
+        cache_insufficient_history: '本地历史不足', risk_warning: '风险警示',
+        target_date_missing: '目标日缺失', suspended: '停牌', fetch_failed: '抓取失败', unknown: '未知',
+      };
+      const details = Object.entries(labels)
+        .filter(([key]) => Number.isInteger(quality[key]) && (quality[key] > 0 || key === 'excluded'))
+        .map(([key, label]) => `${label} ${quality[key]}`);
+      els.manualUpdateQuality.textContent = details.length
+        ? `数据质量：${details.join(' · ')}`
+        : progressPayload.cloud_progress?.phase === 'ready' ? '快照的日期、文件和数据一致性均已核验。'
+          : active ? '数据质量将在校验后显示。' : '数据质量：未确认';
     }
     const outputs = asObject(progressPayload.outputs) || {};
     const labels = { portal: '门户', factors: '因子', decision: '决策', sync: '同步' };
@@ -1070,13 +1135,14 @@
   function requestManualStatus() {
     if (state.manual.statusPromise) return state.manual.statusPromise;
     const controller = new AbortController();
+    const readId = ++state.manual.lastRead;
     state.manual.statusController = controller;
     state.manual.statusInFlight = true;
     state.manual.statusPromise = fetchManualJson(MANUAL_UPDATE_STATUS_PATH, { signal: controller.signal })
-      .then((payload) => ({ ok: true, value: payload }))
+      .then((payload) => ({ ok: true, value: payload, readId }))
       .catch((error) => {
         if (error && error.name === 'AbortError') return { ok: false, aborted: true, error };
-        return { ok: false, error };
+        return { ok: false, error, readId };
       })
       .finally(() => {
         state.manual.statusInFlight = false;
@@ -1106,7 +1172,7 @@
       if (token !== state.manual.pollToken) return;
       void requestManualStatus().then((result) => {
         if (token !== state.manual.pollToken) return;
-        if (!result.aborted) renderManualUpdate(result);
+        if (!result.aborted && result.readId === state.manual.lastRead) renderManualUpdate(result);
         const next = state.manual.value && state.manual.value.state;
         if (next === 'accepted' || next === 'running') scheduleManualUpdatePoll();
         else void refresh();
@@ -1123,6 +1189,7 @@
   async function runManualUpdate() {
     if (!els.manualUpdate || els.manualUpdate.disabled || state.manual.requestInFlight) return;
     state.manual.requestInFlight = true;
+    state.manual.lastRead += 1;
     state.manual.requestController = new AbortController();
     els.manualUpdate.disabled = true;
     if (els.manualUpdateStatus) {
@@ -1140,7 +1207,11 @@
       const next = safeManualState(payload.state);
       if (next === 'accepted' || next === 'running') beginManualUpdatePolling();
     } catch (error) {
-      if (!error || error.name !== 'AbortError') {
+      if (error?.status === 409 && ['already_running', 'lock_busy'].includes(error.code)) {
+        const result = await requestManualStatus();
+        if (!result.aborted) renderManualUpdate(result);
+        if (['accepted', 'running'].includes(state.manual.value?.state)) beginManualUpdatePolling();
+      } else if (!error || error.name !== 'AbortError') {
         renderManualUpdate({ ok: false, error });
         if (els.manualUpdateStatus) els.manualUpdateStatus.textContent = manualErrorMessage(error);
       }
@@ -1188,10 +1259,11 @@
       row('状态', stateLabel(stateValue), stateValue === 'success' ? 'good' : 'warn'),
       row('目标交易日', safeDate(update.trade_date)),
     ];
-    ['portal', 'factors', 'decision', 'sync'].forEach((group) => {
+    const labels = { portal: '门户', factors: '因子', decision: '决策', sync: '同步' };
+    MANUAL_UPDATE_OUTPUTS.forEach((group) => {
       const item = asObject(freshness[group]);
       const verified = item && item.verified === true;
-      rows.push(row(`${group} 核验`, verified ? `已核验 · ${safeDate(item.as_of)}` : '未核验', verified ? 'good' : 'warn'));
+      rows.push(row(`${labels[group]}核验`, verified ? `已核验 · ${safeDate(item.as_of)}` : '未核验', verified ? 'good' : 'warn'));
     });
     const retry = asObject(update.retry);
     if (retry) rows.push(row('重试', `${safeCount(retry.attempt)} / ${safeCount(retry.max_attempts)}`));
@@ -1215,7 +1287,7 @@
       row('可交易池', safeCount(summary.tradable)),
       row('信号候选池', safeCount(summary.candidate)),
       row('数据日期', safeDate(summary.as_of)),
-      row('数据来源', source === 'fallback' ? '回退池' : source),
+      row('数据来源', source === 'fallback' ? '回退池' : source === 'unknown' ? '未确认' : source),
     ]);
   }
 
@@ -1264,7 +1336,7 @@
     ]);
   }
 
-  function render(results, requestId, manualResult) {
+  function render(results, requestId) {
     if (requestId !== state.requestId) return;
     state.data = results;
     renderSystem(results.health);
@@ -1273,7 +1345,6 @@
     renderOpportunities(results.autoPaper);
     renderFactors(results.factorLibrary);
     renderHarness(results.harness);
-    renderManualUpdate(manualResult);
     const failed = Object.values(results).some((result) => !result.ok);
     els.state.textContent = failed ? '部分状态不可用' : '状态已读取';
     els.state.dataset.state = failed ? 'error' : 'ok';
@@ -1293,11 +1364,18 @@
     state.controller = controller;
     els.refresh.disabled = true;
     els.state.textContent = '正在读取状态…';
+    const manual = requestManualStatus().then(result => {
+      if (result.aborted || result.readId !== state.manual.lastRead || state.manual.requestInFlight) return;
+      renderManualUpdate(result);
+      if (['accepted', 'running'].includes(state.manual.value?.state) && state.manual.pollTimer === null) {
+        beginManualUpdatePolling();
+      }
+    });
     state.refreshPromise = Promise.all([
       readCards(controller.signal),
-      requestManualStatus(),
+      manual,
     ])
-      .then(([results, manualResult]) => render(results, requestId, manualResult))
+      .then(([results]) => render(results, requestId))
       .catch((error) => {
         if (!error || error.name !== 'AbortError') {
           els.state.textContent = '状态读取失败';

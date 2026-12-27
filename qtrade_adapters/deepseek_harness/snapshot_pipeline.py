@@ -371,6 +371,33 @@ def load_current_bound_plan_inputs(
         if not isinstance(record, Mapping) or str(record.get("code")) != symbol:
             raise PortalPlanError("universe_unavailable")
         metadata[symbol] = dict(record)
+    # Recover temporarily missing symbols from a previously verified, larger
+    # generation. Only metadata is reused. Bars must be fetched for the target.
+    if pipeline is not None and target > manifest["target_date"]:
+        paths = pipeline_paths(state_dir, user_data_dir=user_data_dir)
+        choices = []
+        for entry in paths.generations.iterdir():
+            if not _TOKEN_RE.fullmatch(entry.name):
+                continue
+            try:
+                info = _read_json(paths.generation(entry.name) / "manifest.json", 65536)
+                prior = date.fromisoformat(info["target_date"])
+                age = (date.fromisoformat(target) - prior).days
+                if 0 < age <= 180 and len(symbols) < info["total"] <= 5000:
+                    choices.append((info["total"], prior, entry.name))
+            except (ValueError, KeyError, TypeError, OSError, SnapshotPipelineError, PortalRefreshError):
+                continue
+        for _, _, token in sorted(choices, reverse=True):
+            old = read_pipeline_generation(state_dir, user_data_dir=user_data_dir, generation=token)
+            if old is None or old.manifest["target_date"] >= target:
+                continue
+            for item in old.portal.metadata:
+                if len(metadata) >= 5000:
+                    break
+                if item.get("tradable") and item.get("listed"):
+                    metadata.setdefault(item["code"], dict(item))
+            symbols = tuple(sorted(metadata))
+            break
     return {
         "symbols": symbols,
         "metadata": metadata,
@@ -685,7 +712,9 @@ def _verify_artifacts(paths: PipelinePaths, generation: str, portal: PortalSnaps
         portal = portal_refresh.read_generation_snapshot(
             paths.state, user_data_dir=paths.user_data, generation=portal_generation,
         )
-    if portal is None or portal.manifest.get("target_date") != target or portal.manifest.get("content_sha256") != content:
+    if (portal is None or portal.manifest.get("generation") != portal_generation
+            or portal.manifest.get("universe_token") != universe
+            or portal.manifest.get("target_date") != target or portal.manifest.get("content_sha256") != content):
         raise SnapshotPipelineError("portal_binding_invalid")
     if portal.manifest.get("schema_version") != portal_refresh.HISTORY_SCHEMA_VERSION:
         raise SnapshotPipelineError("portal_schema_unsupported")
@@ -774,6 +803,11 @@ def read_current_pipeline(
     *,
     user_data_dir: str,
 ) -> PipelineSnapshot | None:
+    return _read_current_pipeline(state_dir, user_data_dir=user_data_dir, require_current_portal=False)
+
+
+def _read_current_pipeline(state_dir, *, user_data_dir, require_current_portal: bool) -> PipelineSnapshot | None:
+    """Validate both pointers in one pass when transferring a complete pair."""
     try:
         paths = _paths(state_dir, user_data_dir)
         _validate_layout(paths)
@@ -781,7 +815,12 @@ def read_current_pipeline(
         if not isinstance(pointer, Mapping) or set(pointer) != _PIPELINE_POINTER_KEYS or pointer.get("schema_version") != SCHEMA_VERSION:
             return None
         generation = _token(pointer.get("generation"))
-        snapshot = _verify_artifacts(paths, generation)
+        portal = None
+        if require_current_portal:
+            portal = portal_refresh.read_current_snapshot(paths.state, user_data_dir=paths.user_data)
+            if portal is None:
+                return None
+        snapshot = _verify_artifacts(paths, generation, portal=portal)
         for key in (
             "target_date", "portal_generation", "portal_content_sha256", "universe_token", "total", "computable", "candidate",
             "portal_db_schema", "portal_db_size", "portal_db_sha256", "portal_metadata_schema", "portal_metadata_size",
@@ -1055,14 +1094,16 @@ def build_decision_records(factors: Mapping[str, object], *, target_date: str) -
 
 def _status_payload(state: str, reason: str, target: str, started_at: str, *, step: str | None = None, outputs=None, freshness=None, output_meta=None, finished_at=None, progress=None, stock_progress=None, data_quality=None, current_complete_date=None, current_portal_date=None, job_id=None) -> dict[str, object]:
     pipeline_progress = progress or {"completed": 0, "total": 4, "current": step}
+    heartbeat = finished_at or datetime.now().isoformat(timespec="seconds")
+    elapsed = (datetime.fromisoformat(heartbeat) - datetime.fromisoformat(started_at)).total_seconds()
     return {
         "schema_version": 1, "mode": "full_pipeline", "accepted": state == "accepted", "state": state,
         "trade_date": target, "started_at": started_at, "finished_at": finished_at, "reason": reason,
         "step": step, "outputs": outputs or {"portal": False, "factors": False, "decision": False, "sync": False},
         "freshness": freshness or {}, "output_meta": output_meta or {},
         "retry": {"attempt": 0, "max_attempts": 0, "next_attempt_at": None},
-        "job_id": job_id, "heartbeat_at": finished_at or datetime.now().isoformat(timespec="seconds"),
-        "elapsed_seconds": 0.0, "progress": pipeline_progress,
+        "job_id": job_id, "heartbeat_at": heartbeat,
+        "elapsed_seconds": max(0.0, elapsed), "progress": pipeline_progress,
         "pipeline_progress": pipeline_progress,
         "stock_progress": stock_progress or {"completed": 0, "total": 0, "failed": 0, "pending": 0},
         "data_quality": data_quality or {},
@@ -1258,7 +1299,10 @@ def run_snapshot_pipeline(
         if not pipeline_lease.acquire():
             _write_status(status_path, _status_payload("failure", "lease_busy", target, started_at, finished_at=datetime.now().isoformat(timespec="seconds"), job_id=identifier))
             return 1
-        _write_status(status_path, _status_payload("running", "pipeline_running", target, started_at, step="portal", job_id=identifier))
+        _write_status(status_path, _status_payload(
+            "running", "pipeline_running", target, started_at, step="portal", job_id=identifier,
+            current_complete_date=current_complete_date, current_portal_date=current_portal_date,
+        ))
         try:
             if plan_inputs_builder is not None:
                 if date.fromisoformat(target).weekday() >= 5:
@@ -1375,6 +1419,7 @@ def run_snapshot_pipeline(
                     "running", "pipeline_running", target, started_at,
                     step="portal", progress={"completed": 0, "total": 4, "current": "portal"},
                     stock_progress=progress,
+                    data_quality={"excluded": excluded},
                     current_complete_date=current_complete_date,
                     current_portal_date=current_portal_date,
                     job_id=identifier,
@@ -1448,7 +1493,7 @@ def run_snapshot_pipeline(
         )
         check_deadline()
         factor_count = len(factors.get("records", []))
-        freshness["factors"] = {"verified": True, "as_of": target, "source": "qtrade_mirror", "reason": "verified", "factor_count": factor_count, "valid_count": factor_count}
+        freshness["factors"] = {"verified": True, "as_of": target, "source": "qtrade_mirror", "reason": "verified", "factor_count": factor_count, "valid_count": factors.get("valid_count")}
         _write_status(status_path, _status_payload("running", "pipeline_running", target, started_at, step="decision", outputs={"portal": True, "factors": True, "decision": False, "sync": False}, freshness=freshness, progress={"completed": 2, "total": 4, "current": "decision"}, stock_progress=stock_progress, data_quality=data_quality, current_complete_date=current_complete_date, current_portal_date=target, job_id=identifier))
         decisions = _run_owned_call(
             decision_builder, (factors,), {"target_date": target},
@@ -1555,7 +1600,7 @@ def run_snapshot_pipeline(
 __all__ = [
     "DECISION_ALGORITHM_VERSION", "FACTOR_ALGORITHM_VERSION", "PipelinePaths", "PipelineSnapshot",
     "SnapshotPipelineError", "build_decision_records", "build_factor_records", "load_current_bound_plan_inputs",
-    "load_current_or_bootstrap_bound_plan_inputs",
+    "load_current_or_bootstrap_bound_plan_inputs", "build_trusted_plan",
     "load_trade_calendar_dates",
     "pipeline_paths", "prepare_snapshot_candidate", "publish_pipeline", "read_current_pipeline",
     "read_pipeline_generation", "run_snapshot_pipeline",

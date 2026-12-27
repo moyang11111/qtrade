@@ -13,7 +13,10 @@ from pathlib import Path
 import re
 import sqlite3
 
-import pandas as pd
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 from .config import resolve_base_dir
 
@@ -529,6 +532,10 @@ class MainboardMarketDataAdapter:
                     merged[date] = row
         if not merged:
             return None
+        # Calendar and validation workers only need symbol normalization.
+        # Avoid loading pandas in every short-lived Windows child.
+        import pandas as pd
+
         frame = pd.DataFrame(sorted(merged.values(), key=lambda row: str(row["date"])))
         frame["date"] = pd.to_datetime(frame["date"], errors="coerce")
         for column in ("open", "high", "low", "close", "volume"):

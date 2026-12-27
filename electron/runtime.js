@@ -4,7 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const net = require('net');
 const http = require('http');
-const { spawn, spawnSync } = require('child_process');
+const { execFile, spawn, spawnSync } = require('child_process');
 
 const HEALTH_PATH = '/api/health';
 // Loading an existing full local market-data cache can legitimately take more
@@ -60,6 +60,14 @@ function requiredRuntimeResources(paths) {
   return [
     ['server.py', paths.serverScript],
     ['scripts/daily_update_1830.py', paths.schedulerScript],
+    ['static/studio.html', path.join(paths.root, 'static/studio.html')],
+    ['static/js/studio.js', path.join(paths.root, 'static/js/studio.js')],
+    ['static/js/workbench.js', path.join(paths.root, 'static/js/workbench.js')],
+    ['static/js/review.js', path.join(paths.root, 'static/js/review.js')],
+    ['static/css/studio.css', path.join(paths.root, 'static/css/studio.css')],
+    ['static/vendor/lightweight-charts-4.2.1.js', path.join(paths.root, 'static/vendor/lightweight-charts-4.2.1.js')],
+    ['qtrade_factors/studio.py', path.join(paths.root, 'qtrade_factors/studio.py')],
+    ['qtrade_factors/review.py', path.join(paths.root, 'qtrade_factors/review.py')],
     ['static/index.html', path.join(paths.staticDir, 'index.html')],
     ['paper_trading/engine.py', path.join(paths.paperTradingDir, 'engine.py')],
     ['qtrade_base_bridge.py', paths.bridgeScript],
@@ -112,6 +120,22 @@ function resolveFactorLibraryFile(userDataPath) {
     throw new Error('QTrade factor library requires an Electron user-data directory.');
   }
   return path.join(userDataPath, 'factor_library.json');
+}
+
+// Portable Windows installations keep the runtime beside the versioned app.
+function resolveDesktopEnv(execPath, env) {
+  const apps = path.dirname(path.dirname(execPath));
+  if (path.basename(apps).toLowerCase() !== 'apps') return env;
+  const defaults = {
+    QTRADE_PYTHON: path.join(apps, 'runtime', '.venv', 'Scripts', 'python.exe'),
+    QTRADE_BASE_DIR: path.resolve(apps, '..', 'project', 'third_party', 'deepseek-harness-quant'),
+  };
+  const resolved = { ...env };
+  for (const [key, fallback] of Object.entries(defaults)) {
+    const value = env[key]?.trim() || fallback;
+    if (path.isAbsolute(value) && fs.existsSync(value)) resolved[key] = fs.realpathSync.native(value);
+  }
+  return resolved;
 }
 
 function pythonCandidates({ platform = process.platform, env = process.env } = {}) {
@@ -193,15 +217,26 @@ function parsePythonPreflight(result, candidate, requiredModules) {
   };
 }
 
-function probePythonDetails(candidate, {
-  spawnSyncImpl = spawnSync,
+function runPreflight(command, args, options) {
+  return new Promise((resolve) => {
+    execFile(command, args, options, (error, stdout) => {
+      if (error?.killed && !options.signal?.aborted) error.code = 'ETIMEDOUT';
+      resolve({ status: error ? error.code : 0, stdout, error });
+    });
+  });
+}
+
+async function probePythonDetails(candidate, {
+  runProbe = runPreflight,
+  signal,
   timeoutMs = DEFAULT_PYTHON_PREFLIGHT_TIMEOUT_MS,
   requiredModules = DEFAULT_REQUIRED_PYTHON_MODULES,
 } = {}) {
   const modules = normalizeRequiredModules(requiredModules);
   for (let attempt = 1; attempt <= MAX_PYTHON_PREFLIGHT_ATTEMPTS; attempt += 1) {
     try {
-      const result = spawnSyncImpl(
+      signal?.throwIfAborted();
+      const result = await runProbe(
         candidate.command,
         [...candidate.args, '-c', buildPythonPreflightScript(modules)],
         {
@@ -209,14 +244,16 @@ function probePythonDetails(candidate, {
           timeout: timeoutMs,
           shell: false,
           windowsHide: true,
-          stdio: ['ignore', 'pipe', 'pipe'],
+          signal,
         }
       );
+      signal?.throwIfAborted();
       const details = parsePythonPreflight(result, candidate, modules);
       details.attempts = attempt;
       details.timeoutMs = timeoutMs;
       if (!details.timedOut || attempt === MAX_PYTHON_PREFLIGHT_ATTEMPTS) return details;
     } catch (error) {
+      signal?.throwIfAborted();
       const timedOut = isPythonPreflightTimeout(error);
       if (!timedOut || attempt === MAX_PYTHON_PREFLIGHT_ATTEMPTS) {
         return {
@@ -239,8 +276,8 @@ function probePythonDetails(candidate, {
   throw new Error('Python preflight attempt loop did not return a result.');
 }
 
-function probePython(candidate, options = {}) {
-  return probePythonDetails(candidate, options).ok;
+async function probePython(candidate, options = {}) {
+  return (await probePythonDetails(candidate, options)).ok;
 }
 
 function describePythonFailure(candidate, details) {
@@ -268,18 +305,19 @@ function describePythonFailure(candidate, details) {
   return `${candidate.source || 'Python candidate'}; Python path/source: ${details.pythonPath}; ${problems.join('; ')}`;
 }
 
-function findPython({
+async function findPython({
   platform = process.platform,
   env = process.env,
   candidates = pythonCandidates({ platform, env }),
-  spawnSyncImpl = spawnSync,
+  runProbe = runPreflight,
+  signal,
   requiredModules = DEFAULT_REQUIRED_PYTHON_MODULES,
 } = {}) {
   const modules = normalizeRequiredModules(requiredModules);
   const configured = typeof env.QTRADE_PYTHON === 'string' ? env.QTRADE_PYTHON.trim() : '';
   if (configured) {
     const candidate = { command: configured, args: [], source: 'QTRADE_PYTHON' };
-    const details = probePythonDetails(candidate, { spawnSyncImpl, requiredModules: modules });
+    const details = await probePythonDetails(candidate, { runProbe, signal, requiredModules: modules });
     if (details.ok) return candidate;
     throw new Error(
       `QTRADE_PYTHON is explicitly configured but failed QTrade Python preflight: ` +
@@ -291,7 +329,7 @@ function findPython({
 
   const failures = [];
   for (const candidate of candidates) {
-    const details = probePythonDetails(candidate, { spawnSyncImpl, requiredModules: modules });
+    const details = await probePythonDetails(candidate, { runProbe, signal, requiredModules: modules });
     if (details.ok) {
       return candidate;
     }
@@ -569,6 +607,7 @@ function buildServerArguments({
 }
 
 async function waitForBackend({
+  signal,
   child,
   port,
   timeoutMs = DEFAULT_STARTUP_TIMEOUT_MS,
@@ -594,11 +633,13 @@ async function waitForBackend({
   let lastReason = 'no health response';
   try {
     while (Date.now() < deadline) {
+      signal?.throwIfAborted();
       if (earlyFailure) throw earlyFailure;
       if (processHasExited(child)) {
         throw new Error('QTrade Python backend exited before health check.');
       }
       const health = await requestHealthImpl({ port });
+      signal?.throwIfAborted();
       if (health.ok) return health.payload;
       lastReason = health.reason || lastReason;
       if (earlyFailure) throw earlyFailure;
@@ -616,6 +657,7 @@ async function waitForBackend({
 }
 
 async function startBackend({
+  signal,
   paths,
   python,
   env = {},
@@ -638,6 +680,7 @@ async function startBackend({
   }
   assertRuntimeResources(paths);
   const port = await getAvailablePort({ preferredPort });
+  signal?.throwIfAborted();
   const output = { stdout: '', stderr: '' };
   const args = buildServerArguments({
     python,
@@ -669,6 +712,7 @@ async function startBackend({
   });
   try {
     await waitForBackend({
+      signal,
       child,
       port,
       timeoutMs: startupTimeoutMs,
@@ -716,6 +760,7 @@ module.exports = {
   requestHealth,
   requestManualUpdateStop,
   resolveDataDirectory,
+  resolveDesktopEnv,
   resolveFactorLibraryFile,
   resolveRuntimePaths,
   startBackend,

@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>QTrade · 因子研究</title>
+<link rel="stylesheet" href="/css/studio.css">
+<script defer src="/vendor/lightweight-charts-4.2.1.js"></script>
+<script defer src="/js/workbench.js"></script>
+<script defer src="/js/review.js"></script>
+<script defer src="/js/studio.js"></script>
+</head>
+<body>
+<header><div class="wrap bar">
+<div class="brand"><svg viewBox="0 0 40 40" width="36" height="36" fill="none" aria-hidden="true">
+<path d="M32 19A13 13 0 1 0 19 32" stroke="#ff742e" stroke-width="7.5" stroke-linecap="round"/>
+<path d="m19 22 6-6 13 15-6 6z" fill="#202430"/></svg>QTrade</div>
+<nav id="nav" aria-label="主导航"></nav>
+<div class="actions"><button id="theme" class="soft" type="button" aria-label="切换到黑紫主题">
+<svg class="moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M20.8 14.2A9.1 9.1 0 0 1 9.8 3.2a9.15 9.15 0 1 0 11 11Z"/></svg>
+<svg class="sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>
+</button><button id="update"></button><div id="progress" hidden></div></div>
+</div></header>
+<main class="wrap">
+<div class="title"><h1 id="title">每日优选</h1><div id="subtitle"></div>
+<div class="dates glass"><button id="prev" aria-label="上个交易日">‹</button><label id="calendar"><select id="date" aria-label="行情日期"></select></label><button id="next" aria-label="下个交易日">›</button></div></div>
+<div id="view" aria-live="polite"><div class="glass empty">正在核对收盘行情并计算因子…</div></div>
+<footer>QTrade &nbsp; / &nbsp; 本地研究 &nbsp; · &nbsp; 评分为横截面相对排名，不代表上涨概率。历史表现不预示未来收益。</footer>
+</main>
+<dialog id="modal"></dialog><div role="status" id="toast" hidden></div>
+</body></html>

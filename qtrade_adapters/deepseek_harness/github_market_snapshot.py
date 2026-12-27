@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 import uuid
 import zipfile
 from datetime import date, datetime
@@ -51,13 +52,10 @@ def _paths(user_data_dir: str | Path):
 
 def _verified_pair(user_data_dir: str | Path):
     state, portal_paths, pipeline_paths = _paths(user_data_dir)
-    portal = portal_refresh.read_current_snapshot(state, user_data_dir=user_data_dir)
-    pipeline = snapshot_pipeline.read_current_pipeline(state, user_data_dir=user_data_dir)
-    if portal is None or pipeline is None:
+    pipeline = snapshot_pipeline._read_current_pipeline(state, user_data_dir=user_data_dir, require_current_portal=True)
+    if pipeline is None:
         raise MarketSnapshotError("snapshot_unavailable")
-    if pipeline.manifest["portal_generation"] != portal.manifest["generation"] or pipeline.manifest["target_date"] != portal.manifest["target_date"]:
-        raise MarketSnapshotError("snapshot_pair_mismatch")
-    return portal_paths, pipeline_paths, portal, pipeline
+    return portal_paths, pipeline_paths, pipeline.portal, pipeline
 
 
 def export_bundle(user_data_dir: str | Path, output: str | Path) -> dict[str, object]:
@@ -123,11 +121,10 @@ def _extract_verified_bundle(bundle: Path, temporary_user_data: Path):
                     shutil.copyfileobj(source, sink, length=1024 * 1024)
     except (KeyError, ValueError, TypeError, zipfile.BadZipFile, OSError, portal_refresh.PortalRefreshError, snapshot_pipeline.SnapshotPipelineError) as exc:
         raise MarketSnapshotError("bundle_invalid") from exc
-    portal = portal_refresh.read_current_snapshot(state, user_data_dir=temporary_user_data)
-    pipeline = snapshot_pipeline.read_current_pipeline(state, user_data_dir=temporary_user_data)
-    if portal is None or pipeline is None or pipeline.manifest["portal_generation"] != portal.manifest["generation"] or pipeline.manifest["target_date"] != portal.manifest["target_date"]:
+    pipeline = snapshot_pipeline._read_current_pipeline(state, user_data_dir=temporary_user_data, require_current_portal=True)
+    if pipeline is None:
         raise MarketSnapshotError("bundle_verification_failed")
-    return portal, pipeline
+    return pipeline.portal, pipeline
 
 
 def import_bundle(
@@ -190,7 +187,11 @@ def import_bundle(
                 if staging.exists():
                     shutil.rmtree(staging)
         # Revalidate after copying, including any preexisting generation names.
-        if portal_refresh.read_generation_snapshot(state, user_data_dir=user_data_dir, generation=portal.manifest["generation"]) is None or snapshot_pipeline.read_pipeline_generation(state, user_data_dir=user_data_dir, generation=pipeline.manifest["generation"]) is None:
+        # The pipeline reader verifies its bound portal generation as well.
+        installed = snapshot_pipeline.read_pipeline_generation(
+            state, user_data_dir=user_data_dir, generation=pipeline.manifest["generation"],
+        )
+        if installed is None or installed.manifest != pipeline.manifest or installed.portal.manifest != portal.manifest:
             raise MarketSnapshotError("installed_generation_invalid")
         if stop_event is not None and stop_event.is_set():
             raise MarketSnapshotError("aborted")
@@ -218,7 +219,15 @@ def import_bundle(
         return date
 
 
-def download_latest_bundle(repository: str, token: str, output: str | Path) -> dict[str, object]:
+def _check_stop(stop_event) -> None:
+    if stop_event is not None and stop_event.is_set():
+        raise MarketSnapshotError("aborted")
+
+
+def download_latest_bundle(
+    repository: str, token: str, output: str | Path, *,
+    expected_target_date: str | None = None, stop_event=None, progress_fn=None,
+) -> dict[str, object]:
     """Download the newest private Release asset with an authenticated API call."""
 
     import requests
@@ -230,55 +239,80 @@ def download_latest_bundle(repository: str, token: str, output: str | Path) -> d
     api = f"https://api.github.com/repos/{repository}"
     headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
     try:
-        release_response = requests.get(f"{api}/releases/latest", headers=headers, timeout=30)
-        release_response.raise_for_status()
-        release = release_response.json()
-        assets = [item for item in release.get("assets", ()) if item.get("name") == "qtrade-market.zip" and item.get("state") == "uploaded"]
+        _check_stop(stop_event)
+        release_response = requests.get(f"{api}/releases/latest", headers=headers, timeout=(10, 20))
+        try:
+            release_response.raise_for_status()
+            release = release_response.json()
+        finally:
+            release_response.close()
+        _check_stop(stop_event)
+        tag = release.get("tag_name") if isinstance(release, dict) else None
+        if not isinstance(tag, str) or not tag.startswith("data-") or snapshot_pipeline._date(tag[5:]) is None:
+            raise MarketSnapshotError("release_date_invalid")
+        if expected_target_date is not None and tag != f"data-{expected_target_date}":
+            raise MarketSnapshotError("release_date_mismatch")
+        if not isinstance(release.get("assets"), list):
+            raise MarketSnapshotError("release_asset_missing")
+        assets = [item for item in release["assets"] if isinstance(item, dict)
+                  and item.get("name") == "qtrade-market.zip" and item.get("state") == "uploaded"]
         if len(assets) != 1:
             raise MarketSnapshotError("release_asset_missing")
         asset = assets[0]
         digest = asset.get("digest", "")
-        if not isinstance(digest, str) or re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest) is None or not isinstance(asset.get("id"), int):
+        if not isinstance(digest, str) or re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest) is None or type(asset.get("id")) is not int:
             raise MarketSnapshotError("release_digest_missing")
-        if not isinstance(asset.get("size"), int) or not 0 < asset["size"] <= MAX_ARCHIVE_BYTES:
+        if type(asset.get("size")) is not int or not 0 < asset["size"] <= MAX_ARCHIVE_BYTES:
             raise MarketSnapshotError("release_asset_too_large")
+        output_path = Path(output)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        staging = output_path.with_name(f".{output_path.name}.{uuid.uuid4().hex}.tmp")
+        if progress_fn:
+            progress_fn(0, asset["size"])
+        _check_stop(stop_event)
         asset_response = requests.get(
             f"{api}/releases/assets/{asset['id']}",
             headers={**headers, "Accept": "application/octet-stream"},
-            timeout=30,
+            timeout=(10, 20),
             allow_redirects=False,
             stream=True,
         )
         if asset_response.status_code in {301, 302, 303, 307, 308}:
             location = asset_response.headers.get("Location", "")
+            asset_response.close()
             host = urlparse(location)
             if host.scheme != "https" or host.hostname not in {"objects.githubusercontent.com", "release-assets.githubusercontent.com", "github.com"}:
                 raise MarketSnapshotError("asset_redirect_invalid")
-            asset_response.close()
-            asset_response = requests.get(location, timeout=(30, 120), stream=True)
-        asset_response.raise_for_status()
-        output_path = Path(output)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        staging = output_path.with_name(f".{output_path.name}.{uuid.uuid4().hex}.tmp")
+            _check_stop(stop_event)
+            asset_response = requests.get(location, timeout=(10, 20), stream=True, allow_redirects=False)
         try:
+            asset_response.raise_for_status()
+            if asset_response.status_code != 200:
+                raise MarketSnapshotError("github_download_failed")
             actual = hashlib.sha256()
             total = 0
+            last_report = time.monotonic()
             with staging.open("xb") as target:
-                for chunk in asset_response.iter_content(1024 * 1024):
+                for chunk in asset_response.iter_content(128 * 1024):
+                    _check_stop(stop_event)
                     if not chunk:
                         continue
                     total += len(chunk)
-                    if total > MAX_ARCHIVE_BYTES:
+                    if total > asset["size"]:
                         raise MarketSnapshotError("release_asset_too_large")
                     target.write(chunk)
                     actual.update(chunk)
+                    if progress_fn and (total == asset["size"] or time.monotonic() - last_report >= 0.5):
+                        progress_fn(total, asset["size"])
+                        last_report = time.monotonic()
+            _check_stop(stop_event)
             if total != asset["size"] or actual.hexdigest() != digest[7:].lower():
                 raise MarketSnapshotError("release_digest_mismatch")
             os.replace(staging, output_path)
         finally:
             asset_response.close()
             staging.unlink(missing_ok=True)
-        return {"target_date": release.get("tag_name"), "sha256": actual.hexdigest(), "bytes": total}
+        return {"target_date": tag, "sha256": actual.hexdigest(), "bytes": total}
     except requests.RequestException as exc:
         raise MarketSnapshotError("github_download_failed") from exc
 
@@ -286,14 +320,29 @@ def download_latest_bundle(repository: str, token: str, output: str | Path) -> d
 def run_cloud_first(base_dir, target_date, **kwargs) -> int:
     """Let the existing update button consume a matching private Release first."""
 
-    environment = kwargs.get("environment") or os.environ
+    environment = kwargs.get("environment")
+    if environment is None:
+        environment = os.environ
     repository = environment.get("QTRADE_DATA_GITHUB_REPO", "")
     token = environment.get("QTRADE_DATA_GITHUB_TOKEN", "")
+    stop_event = kwargs.get("stop_event")
+    if stop_event is not None and stop_event.is_set():
+        return 1
     if not repository or not token:
         return snapshot_pipeline.run_snapshot_pipeline(base_dir, target_date, **kwargs)
     target = target_date.isoformat() if isinstance(target_date, date) else str(target_date)
     status_path = Path(kwargs["status_file"])
     user_data = Path(kwargs["user_data_dir"])
+    started_at = datetime.now().isoformat(timespec="seconds")
+
+    def report(phase, completed=0, total=0):
+        _check_stop(stop_event)
+        payload = snapshot_pipeline._status_payload(
+            "running", "pipeline_running", target, started_at, job_id=kwargs.get("job_id"),
+        )
+        payload["cloud_progress"] = {"phase": phase, "completed": completed, "total": total}
+        snapshot_pipeline._write_status(status_path, payload)
+
     manual_lease = None
     if kwargs.get("lease_token") is not None:
         if kwargs.get("lease_path") is None:
@@ -305,40 +354,65 @@ def run_cloud_first(base_dir, target_date, **kwargs) -> int:
         lease = snapshot_pipeline._PipelineLease(status_path.with_name("daily_update_1830.lock"))
         if not lease.acquire():
             return 1
+        installed = False
         try:
             with tempfile.TemporaryDirectory(prefix="qtrade-github-") as temporary:
                 bundle = Path(temporary) / "qtrade-market.zip"
-                release = download_latest_bundle(repository, token, bundle)
+                report("checking")
+                release = download_latest_bundle(
+                    repository, token, bundle, expected_target_date=target, stop_event=stop_event,
+                    progress_fn=lambda completed, total: report("downloading", completed, total),
+                )
                 if release["target_date"] == f"data-{target}":
+                    report("verifying")
                     result = import_bundle(
                         user_data, bundle, expected_sha256=release["sha256"],
                         expected_target_date=target,
                         prepare_fn=kwargs.get("prepare_fn"),
                         activate_fn=kwargs.get("activate_fn"),
-                        commit_fn=kwargs.get("commit_fn"), stop_event=kwargs.get("stop_event"),
+                        commit_fn=kwargs.get("commit_fn"), stop_event=stop_event,
                     )
+                    installed = result == target
                     active = snapshot_pipeline.read_current_pipeline(user_data / "state", user_data_dir=user_data)
                     if result in {target, "already_current"} and active is not None and active.manifest["target_date"] == target:
                         now = datetime.now().isoformat(timespec="seconds")
                         total = active.manifest["total"]
+                        freshness = {
+                            key: {"verified": True, "as_of": target, "source": "qtrade_mirror", "reason": "verified"}
+                            for key in ("portal", "factors", "decision", "sync")
+                        }
+                        freshness["portal"].update(total=total, coverage=total)
+                        freshness["factors"].update(factor_count=total, valid_count=active.factors["valid_count"])
+                        freshness["decision"]["pool_count"] = len(active.decision["records"])
                         payload = snapshot_pipeline._status_payload(
-                            "success", "completed", target, now,
+                            "success", "completed", target, started_at, freshness=freshness,
                             step="sync", finished_at=now, job_id=kwargs.get("job_id"),
                             outputs={key: True for key in ("portal", "factors", "decision", "sync")},
                             progress={"completed": 4, "total": 4, "current": None},
                             stock_progress={"completed": total, "total": total, "failed": 0, "pending": 0},
                             current_complete_date=target, current_portal_date=target,
-                            output_meta={"pipeline": {"generation": active.manifest["generation"], "target_date": target, "total": total}},
+                            output_meta={"pipeline": {
+                                "generation": active.manifest["generation"], "target_date": target, "total": total,
+                                "portal_generation": active.manifest["portal_generation"],
+                                "content_sha256": active.manifest["portal_content_sha256"],
+                                "universe_token": active.manifest["universe_token"],
+                            }},
                         )
+                        payload["cloud_progress"] = {"phase": "ready", "completed": 0, "total": 0}
                         snapshot_pipeline._write_status(status_path, payload)
                         return 0
+                    # An older Release may not replace a newer installed snapshot.
+                    return 1
         except (MarketSnapshotError, OSError, ValueError):
             # The local provider remains available if GitHub has not published a
             # matching verified day or is temporarily unreachable.
-            pass
+            if installed or (stop_event is not None and stop_event.is_set()):
+                return 1
         finally:
             lease.release()
     finally:
         if manual_lease is not None:
             manual_lease.release()
+    if stop_event is not None and stop_event.is_set():
+        return 1
     return snapshot_pipeline.run_snapshot_pipeline(base_dir, target_date, **kwargs)

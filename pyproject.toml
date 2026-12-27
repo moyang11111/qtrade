@@ -35,6 +35,7 @@ dependencies = [
     "statsmodels>=0.14.0",
     "seaborn>=0.12.0",
     "akshare>=1.10.0",
+    "tzdata; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]

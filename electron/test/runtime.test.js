@@ -38,7 +38,12 @@ test('desktop startup allows a bounded full-cache initialization window', () => 
 test('desktop window allows the collapsible research layout', () => {
   const main = fs.readFileSync(path.join(PROJECT_ROOT, 'electron', 'main.js'), 'utf8');
   assert.match(main, /minWidth:\s*760/);
-  assert.match(main, /backgroundColor:\s*'#0B111B'/);
+  assert.match(main, /let theme = 'light'/);
+  assert.match(main, /nativeTheme\.themeSource\s*=\s*theme/);
+  assert.match(main, /backgroundColor: themes\[theme\]\.backgroundColor/);
+  assert.match(main, /dark: \{ backgroundColor: '#101015'/);
+  assert.match(main, /setTitleBarOverlay\(overlay\(\)\)/);
+  assert.match(main, /backgroundColor:\s*'#FFFFFF'/);
   assert.match(main, /contextIsolation:\s*true/);
   assert.match(main, /sandbox:\s*true/);
   assert.match(main, /QTRADE_ELECTRON_PROFILE_DIR/);
@@ -127,6 +132,14 @@ test('required packaged resources include the Python server and its local import
   assert.deepEqual(labels, [
     'server.py',
     'scripts/daily_update_1830.py',
+    'static/studio.html',
+    'static/js/studio.js',
+    'static/js/workbench.js',
+    'static/js/review.js',
+    'static/css/studio.css',
+    'static/vendor/lightweight-charts-4.2.1.js',
+    'qtrade_factors/studio.py',
+    'qtrade_factors/review.py',
     'static/index.html',
     'paper_trading/engine.py',
     'qtrade_base_bridge.py',
@@ -173,13 +186,13 @@ test('resource preflight rejects a missing packaged scheduler script', () => {
   );
 });
 
-test('Python discovery honors QTRADE_PYTHON without shell parsing', () => {
+test('Python discovery honors QTRADE_PYTHON without shell parsing', async () => {
   const calls = [];
   const configured = 'C:\\Program Files\\Python312\\python.exe';
-  const candidate = runtime.findPython({
+  const candidate = await runtime.findPython({
     platform: 'win32',
     env: { QTRADE_PYTHON: configured },
-    spawnSyncImpl(command, args, options) {
+    runProbe(command, args, options) {
       calls.push({ command, args, options });
       return {
         status: 0,
@@ -194,16 +207,17 @@ test('Python discovery honors QTRADE_PYTHON without shell parsing', () => {
   assert.deepEqual(candidate.args, []);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].options.shell, false);
+  assert.equal(calls[0].options.windowsHide, true);
   assert.equal(calls[0].command, configured);
   assert.equal(calls[0].args.at(-2), '-c');
   assert.match(calls[0].args.at(-1), /sys\.version_info >= \(3, 10\)/);
 });
 
-test('Python version probe rejects pre-3.10 and accepts 3.10+', () => {
+test('Python version probe rejects pre-3.10 and accepts 3.10+', async () => {
   const candidate = { command: 'python', args: [] };
   const probeExpression = [];
-  const oldPython = runtime.probePython(candidate, {
-    spawnSyncImpl: (_command, args) => {
+  const oldPython = await runtime.probePython(candidate, {
+    runProbe: (_command, args) => {
       probeExpression.push(args.at(-1));
       return {
         status: 1,
@@ -213,8 +227,8 @@ test('Python version probe rejects pre-3.10 and accepts 3.10+', () => {
       };
     },
   });
-  const supportedPython = runtime.probePython(candidate, {
-    spawnSyncImpl: (_command, args) => {
+  const supportedPython = await runtime.probePython(candidate, {
+    runProbe: (_command, args) => {
       probeExpression.push(args.at(-1));
       return {
         status: 0,
@@ -232,12 +246,12 @@ test('Python version probe rejects pre-3.10 and accepts 3.10+', () => {
   assert.match(probeExpression[0], /sys\.version_info >= \(3, 10\)/);
 });
 
-test('Python discovery falls back to Windows py -3 and PATH python', () => {
+test('Python discovery falls back to Windows py -3 and PATH python', async () => {
   const calls = [];
-  const candidate = runtime.findPython({
+  const candidate = await runtime.findPython({
     platform: 'win32',
     env: {},
-    spawnSyncImpl(command, args) {
+    runProbe(command, args) {
       calls.push({ command, args });
       return command === 'py'
         ? {
@@ -260,22 +274,22 @@ test('Python discovery falls back to Windows py -3 and PATH python', () => {
   assert.deepEqual(calls[0].args.slice(0, 1), ['-3']);
 });
 
-test('Python discovery reports an actionable error for an unusable explicit candidate', () => {
-  assert.throws(
+test('Python discovery reports an actionable error for an unusable explicit candidate', async () => {
+  await assert.rejects(
     () => runtime.findPython({
       platform: 'win32',
       env: { QTRADE_PYTHON: 'missing-python.exe' },
-      spawnSyncImpl: () => ({ status: 1, error: null }),
+      runProbe: () => ({ status: 1, error: null }),
     }),
     /QTRADE_PYTHON is explicitly configured.*Python path\/source: missing-python\.exe/
   );
 });
 
-test('Python preflight defaults to pandas and akshare without shell execution', () => {
+test('Python preflight defaults to pandas and akshare without shell execution', async () => {
   const calls = [];
   const candidate = { command: 'python', args: [] };
-  const result = runtime.probePythonDetails(candidate, {
-    spawnSyncImpl(command, args, options) {
+  const result = await runtime.probePythonDetails(candidate, {
+    runProbe(command, args, options) {
       calls.push({ command, args, options });
       return {
         status: 0,
@@ -294,11 +308,11 @@ test('Python preflight defaults to pandas and akshare without shell execution', 
   assert.match(calls[0].args.at(-1), /"akshare"/);
 });
 
-test('Python preflight retries one timeout and accepts a successful second attempt', () => {
+test('Python preflight retries one timeout and accepts a successful second attempt', async () => {
   const calls = [];
   const candidate = { command: 'python', args: [] };
-  const result = runtime.probePythonDetails(candidate, {
-    spawnSyncImpl(command, args, options) {
+  const result = await runtime.probePythonDetails(candidate, {
+    runProbe(command, args, options) {
       calls.push({ command, args, options });
       if (calls.length === 1) {
         return {
@@ -328,14 +342,14 @@ test('Python preflight retries one timeout and accepts a successful second attem
   assert.deepEqual(calls.map(({ options }) => options.shell), [false, false]);
 });
 
-test('Python preflight reports bounded timeout failure without a version error', () => {
+test('Python preflight reports bounded timeout failure without a version error', async () => {
   const configured = 'C:\\Program Files\\Python312\\python.exe';
   const calls = [];
-  assert.throws(
+  await assert.rejects(
     () => runtime.findPython({
       platform: 'win32',
       env: { QTRADE_PYTHON: configured },
-      spawnSyncImpl(command, args, options) {
+      runProbe(command, args, options) {
         calls.push({ command, args, options });
         return {
           status: null,
@@ -361,7 +375,7 @@ test('Python preflight reports bounded timeout failure without a version error',
   assert.deepEqual(calls.map(({ command }) => command), [configured, configured]);
 });
 
-test('Python preflight does not retry version or ordinary spawn failures', () => {
+test('Python preflight does not retry version or ordinary spawn failures', async () => {
   const scenarios = [
     {
       name: 'unsupported version',
@@ -394,9 +408,9 @@ test('Python preflight does not retry version or ordinary spawn failures', () =>
 
   for (const scenario of scenarios) {
     let calls = 0;
-    const details = runtime.probePythonDetails(
+    const details = await runtime.probePythonDetails(
       { command: 'python', args: [] },
-      { spawnSyncImpl: () => { calls += 1; return scenario.result; } }
+      { runProbe: () => { calls += 1; return scenario.result; } }
     );
     assert.equal(details.ok, false, scenario.name);
     assert.equal(details.timedOut, false, scenario.name);
@@ -404,19 +418,19 @@ test('Python preflight does not retry version or ordinary spawn failures', () =>
   }
 });
 
-test('Python preflight retry policy is bounded and uses the 15 second timeout', () => {
+test('Python preflight retry policy is bounded and uses the 15 second timeout', async () => {
   assert.equal(runtime.DEFAULT_PYTHON_PREFLIGHT_TIMEOUT_MS, 15_000);
   assert.equal(runtime.MAX_PYTHON_PREFLIGHT_ATTEMPTS, 2);
 });
 
-test('Python preflight reports missing modules and explicit paths do not fall back', () => {
+test('Python preflight reports missing modules and explicit paths do not fall back', async () => {
   const configured = 'C:\\Users\\ASUS\\Apps\\QTrade\\runtime\\.venv\\Scripts\\python.exe';
   const calls = [];
-  assert.throws(
+  await assert.rejects(
     () => runtime.findPython({
       platform: 'win32',
       env: { QTRADE_PYTHON: configured },
-      spawnSyncImpl(command, args) {
+      runProbe(command, args) {
         calls.push({ command, args });
         return {
           status: 1,
@@ -439,12 +453,12 @@ test('Python preflight reports missing modules and explicit paths do not fall ba
   assert.deepEqual(calls.map(({ command }) => command), [configured]);
 });
 
-test('Python preflight required modules can be injected for isolated tools', () => {
+test('Python preflight required modules can be injected for isolated tools', async () => {
   let script = '';
-  const candidate = runtime.findPython({
+  const candidate = await runtime.findPython({
     env: { QTRADE_PYTHON: 'test-python' },
     requiredModules: ['pandas'],
-    spawnSyncImpl: (_command, args) => {
+    runProbe: (_command, args) => {
       script = args.at(-1);
       return {
         status: 0,
@@ -606,7 +620,9 @@ test('backend stop performs the graceful handshake once and carries stateDir', a
     python: { command: 'test-python', args: [] },
     stateDir: 'C:\\Users\\Test\\AppData\\state',
     userDataDir: 'C:\\Users\\Test\\AppData',
-    spawnImpl: (command, args) => {
+    spawnImpl: (command, args, options) => {
+      assert.equal(options.windowsHide, true);
+      assert.equal(options.shell, false);
       spawnArgs = { command, args };
       return child;
     },
@@ -662,6 +678,8 @@ test('backend startup timeout stops the child process', async () => {
 test('preload, package resources, and launcher are present and portable', () => {
   const packageJson = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, 'electron', 'package.json'), 'utf8'));
   assert.equal(packageJson.main, 'main.js');
+  assert.ok(packageJson.build.files.includes('startup.html'));
+  assert.ok(fs.existsSync(path.join(PROJECT_ROOT, 'electron', 'startup.html')));
   assert.ok(fs.existsSync(path.join(PROJECT_ROOT, 'electron', packageJson.main)));
   assert.ok(fs.existsSync(path.join(PROJECT_ROOT, 'electron', 'preload.js')));
   const mainSource = fs.readFileSync(path.join(PROJECT_ROOT, 'electron', 'main.js'), 'utf8');
@@ -810,4 +828,58 @@ test('Windows launcher propagates npm failure codes', { skip: process.platform !
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }
+});
+
+test('portable launch finds the adjacent runtime and honors explicit overrides', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'qtrade-direct-'));
+  try {
+    const exe = path.join(root, 'apps', 'release', 'QTrade.exe');
+    const python = path.join(root, 'apps', 'runtime', '.venv', 'Scripts', 'python.exe');
+    const base = path.join(root, 'project', 'third_party', 'deepseek-harness-quant');
+    assert.deepEqual(runtime.resolveDesktopEnv(exe, {}), {});
+    fs.mkdirSync(path.dirname(python), { recursive: true });
+    fs.writeFileSync(python, '');
+    fs.mkdirSync(base, { recursive: true });
+    assert.deepEqual(runtime.resolveDesktopEnv(exe, {}), {
+      QTRADE_PYTHON: fs.realpathSync.native(python),
+      QTRADE_BASE_DIR: fs.realpathSync.native(base),
+    });
+    const overrides = { QTRADE_PYTHON: 'custom', QTRADE_BASE_DIR: 'custom-data' };
+    assert.deepEqual(runtime.resolveDesktopEnv(exe, overrides), overrides);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('closing during preflight cancels discovery without launching a fallback', async () => {
+  const controller = new AbortController();
+  let attempts = 0;
+  await assert.rejects(runtime.findPython({
+    platform: 'win32', env: {}, signal: controller.signal,
+    runProbe: async () => {
+      attempts++;
+      controller.abort();
+      return { status: 1 };
+    },
+  }), { name: 'AbortError' });
+  assert.equal(attempts, 1);
+});
+
+test('closing while waiting for health stops the backend immediately', async () => {
+  const controller = new AbortController();
+  const child = new EventEmitter();
+  child.exitCode = child.signalCode = null;
+  child.kill = () => { child.exitCode = 0; child.emit('exit', 0); };
+  await assert.rejects(runtime.startBackend({
+    paths: runtime.resolveRuntimePaths({ rootOverride: PROJECT_ROOT }),
+    python: { command: 'test-python', args: [] },
+    signal: controller.signal,
+    spawnImpl: () => child,
+    requestHealthImpl: async () => {
+      controller.abort();
+      return { ok: true };
+    },
+    requestShutdownImpl: async () => {},
+  }), /aborted/i);
+  assert.equal(child.exitCode, 0);
 });

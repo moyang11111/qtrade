@@ -8,6 +8,7 @@ import multiprocessing
 import os
 import shutil
 import sys
+import threading
 import time
 import zipfile
 from datetime import date, timedelta
@@ -207,6 +208,68 @@ def test_market_bundle_rejects_corruption_without_changing_current(tmp_path: Pat
     assert snapshot_pipeline.read_current_pipeline(destination / "state", user_data_dir=destination) is None
 
 
+def test_pair_checks_history_once_and_keeps_original_digest(tmp_path, monkeypatch):
+    user_data, state, portal = _fixture(tmp_path)
+    snapshot_pipeline.publish_pipeline(
+        portal, _factors(), snapshot_pipeline.build_decision_records(_factors(), target_date=TARGET),
+        state_dir=state, user_data_dir=user_data,
+    )
+    calls = []
+    read = portal_refresh._read_database_rows_history
+
+    def counted(*args, **kwargs):
+        rows = read(*args, **kwargs)
+        calls.append(rows)
+        return rows
+
+    monkeypatch.setattr(portal_refresh, "_read_database_rows_history", counted)
+    github_market_snapshot._verified_pair(user_data)
+    assert len(calls) == 1
+    payload = {"metadata": list(portal.metadata), "rows": calls[0]}
+    legacy = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    assert hashlib.sha256(legacy).hexdigest() == portal.manifest["content_sha256"]
+    pointer = state / "portal_refresh" / "current.json"
+    broken = json.loads(pointer.read_text(encoding="utf-8"))
+    broken["manifest_sha256"] = "0" * 64
+    pointer.write_text(json.dumps(broken), encoding="utf-8")
+    with pytest.raises(github_market_snapshot.MarketSnapshotError):
+        github_market_snapshot._verified_pair(user_data)
+
+
+def test_cloud_date_mismatch_skips_asset_then_runs_local(tmp_path, monkeypatch):
+    import requests
+
+    class Release:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"tag_name": "data-2026-08-27"}
+
+        def close(self):
+            pass
+
+    calls = []
+    def latest_only(url, **kwargs):
+        assert url.endswith("/releases/latest")
+        calls.append(url)
+        return Release()
+
+    def local(_base, target, **kwargs):
+        assert not status.with_name("daily_update_1830.lock").exists()
+        calls.append(target)
+        return 0
+
+    monkeypatch.setattr(requests, "get", latest_only)
+    monkeypatch.setattr(snapshot_pipeline, "run_snapshot_pipeline", local)
+    status = tmp_path / "state" / "daily_update_1830.status.json"
+    assert github_market_snapshot.run_cloud_first(
+        tmp_path, TARGET, user_data_dir=tmp_path, status_file=status,
+        environment={"QTRADE_DATA_GITHUB_REPO": "owner/data", "QTRADE_DATA_GITHUB_TOKEN": "example"},
+    ) == 0
+    assert len(calls) == 2 and calls[1] == TARGET
+
+
 def test_private_release_download_checks_digest_and_does_not_forward_token(tmp_path: Path, monkeypatch) -> None:
     payload = b"verified-test-asset"
     digest = hashlib.sha256(payload).hexdigest()
@@ -244,11 +307,23 @@ def test_private_release_download_checks_digest_and_does_not_forward_token(tmp_p
     import requests
     monkeypatch.setattr(requests, "get", fake_get)
     output = tmp_path / "qtrade-market.zip"
-    result = github_market_snapshot.download_latest_bundle("owner/private-data", "test-token", output)
+    events = []
+    result = github_market_snapshot.download_latest_bundle(
+        "owner/private-data", "test-token", output, expected_target_date=TARGET,
+        progress_fn=lambda done, total: events.append((done, total)),
+    )
+    assert events == [(0, len(payload)), (len(payload), len(payload))]
     assert result["sha256"] == digest
     assert output.read_bytes() == payload
     assert calls[0][1]["headers"]["Authorization"] == "Bearer test-token"
     assert "headers" not in calls[2][1]
+    cancelled = threading.Event()
+    with pytest.raises(github_market_snapshot.MarketSnapshotError, match="aborted"):
+        github_market_snapshot.download_latest_bundle(
+            "owner/private-data", "test-token", tmp_path / "other.zip", stop_event=cancelled,
+            progress_fn=lambda done, total: cancelled.set() if done else None,
+        )
+    assert list(tmp_path.iterdir()) == [output]
 
 
 def test_existing_update_button_can_activate_private_release(tmp_path: Path, monkeypatch) -> None:
@@ -263,7 +338,11 @@ def test_existing_update_button_can_activate_private_release(tmp_path: Path, mon
     status_file = tmp_path / "status" / "daily_update_1830.status.json"
     adopted = []
 
-    def download(_repo, _token, output):
+    def download(_repo, _token, output, **kwargs):
+        assert kwargs["expected_target_date"] == TARGET
+        kwargs["progress_fn"](512, 1024)
+        status = json.loads(status_file.read_text(encoding="utf-8"))
+        assert status["cloud_progress"] == {"phase": "downloading", "completed": 512, "total": 1024}
         shutil.copyfile(archive, output)
         return {"target_date": f"data-{TARGET}", "sha256": published["sha256"]}
 
@@ -285,7 +364,11 @@ def test_existing_update_button_can_activate_private_release(tmp_path: Path, mon
     assert result == 0
     assert len(adopted) == 1
     assert adopted[0].manifest["target_date"] == TARGET
-    assert json.loads(status_file.read_text(encoding="utf-8"))["state"] == "success"
+    status = json.loads(status_file.read_text(encoding="utf-8"))
+    assert status["state"] == "success"
+    assert status["cloud_progress"]["phase"] == "ready"
+    assert status["freshness"]["factors"]["valid_count"] == len(SYMBOLS)
+    assert all(status["freshness"][key]["verified"] for key in ("portal", "factors", "decision", "sync"))
 
 
 def test_private_release_does_not_bypass_busy_pipeline_lease(tmp_path: Path, monkeypatch) -> None:

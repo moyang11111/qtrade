@@ -58,7 +58,7 @@ async function main() {
     };
     if (process.argv[2]) env.QTRADE_PYTHON = process.argv[2];
 
-    const python = findPython({ env });
+    const python = await findPython({ env });
     backend = await startBackend({
       paths: resolveRuntimePaths({ rootOverride: PROJECT_ROOT }),
       python,
