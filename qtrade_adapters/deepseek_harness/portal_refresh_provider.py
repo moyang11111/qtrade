@@ -1,7 +1,7 @@
 """Trusted production inputs for the portal refresh worker.
 
 This module is intentionally small and server-owned. It builds a plan from
-the read-only mainboard adapter and uses fixed Tencent and Eastmoney AkShare
+the read-only mainboard adapter and uses fixed Tencent, Sina and Eastmoney AkShare
 interfaces, with TDX as an unadjusted diagnostic. Callers cannot provide
 symbols, dates, URLs, commands, or provider options.
 """
@@ -267,7 +267,7 @@ def _safe_metadata(record: Mapping[str, object], target: str) -> dict[str, objec
 
 
 class AksharePortalProvider:
-    """Fetch qfq bars from Tencent, then Eastmoney; TDX checks raw availability."""
+    """Fetch qfq bars from Tencent, Sina or Eastmoney; TDX checks raw availability."""
 
     PROVIDER_VERSION = PROVIDER_VERSION
 
@@ -368,10 +368,16 @@ class AksharePortalProvider:
             import akshare as ak
 
             with _akshare_network_guard():
-                frame = ak.stock_zh_a_hist(
-                    symbol=code, period="daily", start_date=start_date,
-                    end_date=target_date.replace("-", ""), adjust="qfq", timeout=20,
-                )
+                if source == "sina":
+                    frame = ak.stock_zh_a_daily(
+                        symbol=self._ak_symbol(code), start_date=start_date,
+                        end_date=target_date.replace("-", ""), adjust="qfq",
+                    )
+                else:
+                    frame = ak.stock_zh_a_hist(
+                        symbol=code, period="daily", start_date=start_date,
+                        end_date=target_date.replace("-", ""), adjust="qfq", timeout=20,
+                    )
             if frame is None or frame.empty:
                 # Empty history is ambiguous (source outage versus new listing).
                 # Never exclude a symbol from a publishable universe on that basis.
@@ -390,10 +396,10 @@ class AksharePortalProvider:
                     "high": float(candidate["最高" if source == "eastmoney" else "high"]),
                     "low": float(candidate["最低" if source == "eastmoney" else "low"]),
                     "close": float(candidate["收盘" if source == "eastmoney" else "close"]),
-                    # Both fixed raw endpoints report lots; normalize every
-                    # mainboard stock to shares before factor calculations.
+                    # Sina returns shares. Convert lots to shares for each other
+                    # source before computing volume factors.
                     "volume": float(candidate["成交量" if source == "eastmoney" else "volume"])
-                    * 100,
+                    * (1 if source == "sina" else 100),
                     "adjust": "qfq",
                 }
                 if any(not math.isfinite(values[key]) or values[key] <= 0 for key in ("open", "high", "low", "close", "volume")):
@@ -411,7 +417,7 @@ class AksharePortalProvider:
     def _fetch_rows(self, code: str, target_date: str, start_date: str, minimum: int, *, all_rows: bool = False) -> list[dict[str, object]]:
         quality_reasons: list[str] = []
         provider_failed = False
-        for source in ("tencent", "eastmoney"):
+        for source in ("tencent", "sina", "eastmoney"):
             try:
                 rows = self._source_rows(source, code, target_date, start_date)
                 if len(rows) < minimum:
@@ -425,7 +431,7 @@ class AksharePortalProvider:
         # a target-day raw bar exists, preventing a false 'suspended' exclusion.
         tdx_present = self._tdx_target_present(code, target_date)
         if provider_failed or (tdx_present is True and "target_date_missing" in quality_reasons):
-            # Both external qfq endpoints can fail briefly even when the
+            # External qfq endpoints can fail briefly even when the
             # target-day bar exists. Let the bounded worker retry this item.
             raise PortalWorkerError("provider_failed", transient=True)
         reason = "target_date_missing" if "target_date_missing" in quality_reasons else "insufficient_history"
@@ -453,12 +459,12 @@ class AksharePortalProvider:
         code = normalize_code(symbol)
         if code is None or code not in self.metadata:
             raise RuntimeError("provider symbol unavailable")
-        if self.history_db is None:
+        cached = self._cached_rows(code, target_date) if self.history_db is not None else []
+        if not cached:
             target = _datetime.date.fromisoformat(target_date)
             start = target - _datetime.timedelta(days=600)
             rows = self._fetch_rows(code, target_date, start.strftime("%Y%m%d"), HISTORY_WINDOW)
             return {"rows": rows, "metadata": dict(self.metadata[code])}
-        cached = self._cached_rows(code, target_date)
         if len(cached) < HISTORY_WINDOW:
             raise PortalHistoryError("insufficient_history")
         latest = _datetime.date.fromisoformat(str(cached[-1]["date"]))

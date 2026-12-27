@@ -915,6 +915,21 @@ def _safe_stock_progress(value):
     return result
 
 
+def _safe_cloud_progress(value):
+    """Only expose stage and bounded byte counts, never Release URLs or headers."""
+    if not isinstance(value, dict):
+        return None
+    phase = value.get("phase")
+    if phase not in ("checking", "downloading", "verifying", "ready"):
+        return None
+    done, total = value.get("completed"), value.get("total")
+    if type(done) is not int or type(total) is not int or not 0 <= done <= total <= 256 * 1024 * 1024:
+        return None
+    if (phase == "downloading") != (total > 0):
+        return None
+    return {"phase": phase, "completed": done, "total": total}
+
+
 def _safe_data_quality(value):
     if not isinstance(value, dict):
         return {}
@@ -958,6 +973,38 @@ def resolve_latest_completed_trade_date(now, calendar_dates):
     if not candidates:
         raise ValueError("calendar_unavailable")
     return candidates[-1]
+
+
+def start_studio_sync(controller, stop_event, clock=None):
+    """Check the last closed session on open and after each Shanghai cutoff."""
+    clock = clock or (lambda: datetime.datetime.now(SHANGHAI_TZ).replace(tzinfo=None))
+
+    def run():
+        while not stop_event.is_set():
+            now = clock()
+            deadline = datetime.datetime.combine(now.date(), DAILY_UPDATE_TIME)
+            if now >= deadline:
+                deadline += datetime.timedelta(days=1)
+            for delay in (60, 300, None):
+                if stop_event.is_set():
+                    return
+                controller.start(now=clock())
+                while not stop_event.is_set() and controller.status()["state"] in {"accepted", "running"}:
+                    if stop_event.wait(2):
+                        return
+                status = controller.status()
+                if (delay is None or status["state"] not in {"failure", "timed_out"}
+                        or (deadline - clock()).total_seconds() <= delay):
+                    break
+                if stop_event.wait(delay):
+                    return
+            # A long catch-up can cross today's cutoff. Recheck immediately then.
+            while not stop_event.is_set() and clock() < deadline:
+                stop_event.wait(min(60, max(0, (deadline - clock()).total_seconds())))
+
+    thread = threading.Thread(target=run, name="qtrade-studio-sync", daemon=True)
+    thread.start()
+    return thread
 
 
 def read_manual_update_status(path: Path) -> dict[str, object]:
@@ -1011,6 +1058,7 @@ def read_manual_update_status(path: Path) -> dict[str, object]:
     result["progress"] = _safe_manual_progress(payload.get("progress"))
     result["pipeline_progress"] = _safe_manual_progress(payload.get("pipeline_progress", payload.get("progress")))
     result["stock_progress"] = _safe_stock_progress(payload.get("stock_progress"))
+    result["cloud_progress"] = _safe_cloud_progress(payload.get("cloud_progress"))
     result["data_quality"] = _safe_data_quality(payload.get("data_quality"))
     result["current_complete_date"] = _safe_date_text(payload.get("current_complete_date"))
     result["current_portal_date"] = _safe_date_text(payload.get("current_portal_date"))
@@ -1942,7 +1990,7 @@ class ManualUpdateController:
                 snapshot["accepted"] = snapshot.get("state") == "accepted"
                 if snapshot.get("state") in {"accepted", "running"}:
                     disk = read_manual_update_status(self.status_file)
-                    if disk.get("state") == "running":
+                    if disk.get("state") == "running" and disk.get("trade_date") == snapshot.get("trade_date"):
                         for key in (
                             "outputs",
                             "freshness",
@@ -1953,15 +2001,40 @@ class ManualUpdateController:
                             "progress",
                             "pipeline_progress",
                             "stock_progress",
+                            "cloud_progress",
                             "data_quality",
                             "current_complete_date",
                             "current_portal_date",
                         ):
                             snapshot[key] = disk[key]
-            elif snapshot.get("state") == "idle":
+            else:
+                # A scheduled update or another controller can own the disk
+                # status long after this controller's last manual run ended.
                 disk = read_manual_update_status(self.status_file)
-                if disk.get("state") != "idle":
+                if disk.get("state") == "running":
+                    # GET stays read-only. Let the user start recovery after
+                    # an interrupted run instead of disabling the button forever.
+                    raw = _read_status_record(self.status_file)
+                    if raw and raw.get("state") == "running" and not self.pipeline_lock_path.exists():
+                        lease = _read_lease_record(self.lock_path)
+                        dead = lease is not None and not _pid_is_alive(lease[0])
+                        if dead or (not self.lock_path.exists() and _status_is_stale(raw, self.clock())):
+                            disk.update(state="aborted", reason="stale_running")
                     snapshot = disk
+                elif (
+                    disk.get("state") != "idle" and (
+                        snapshot.get("state") in {"idle", "running"}
+                        or snapshot.get("reason") in {"already_running", "lock_busy"}
+                        or (disk.get("started_at") or "") > (snapshot.get("finished_at") or snapshot.get("started_at") or "")
+                    )
+                ):
+                    snapshot = disk
+            if snapshot.get("state") == "running" and snapshot.get("started_at"):
+                try:
+                    elapsed = (self.clock() - datetime.datetime.fromisoformat(snapshot["started_at"])).total_seconds()
+                    snapshot["elapsed_seconds"] = min(86400.0, max(elapsed, snapshot["elapsed_seconds"]))
+                except (ValueError, TypeError):
+                    pass
             snapshot["accepted"] = snapshot.get("state") == "accepted"
             return snapshot
 
@@ -2151,9 +2224,9 @@ def maybe_auto_update(
                 return 1
             try:
                 if user_data_dir is not None:
-                    from .snapshot_pipeline import run_snapshot_pipeline
+                    from .github_market_snapshot import run_cloud_first
 
-                    return run_snapshot_pipeline(
+                    return run_cloud_first(
                         base,
                         target,
                         user_data_dir=user_data_dir,

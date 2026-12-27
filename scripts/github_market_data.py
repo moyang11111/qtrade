@@ -39,7 +39,10 @@ def main() -> int:
             with tempfile.TemporaryDirectory(prefix="qtrade-github-") as temporary:
                 bundle = Path(temporary) / "qtrade-market.zip"
                 release = github_market_snapshot.download_latest_bundle(args.repo, token, bundle)
-                result = {**release, "result": github_market_snapshot.import_bundle(user_data, bundle, expected_sha256=release["sha256"])}
+                result = {**release, "result": github_market_snapshot.import_bundle(
+                    user_data, bundle, expected_sha256=release["sha256"],
+                    expected_target_date=release["target_date"][5:],
+                )}
         else:
             if args.bundle is None:
                 parser.error("--bundle is required for collect")

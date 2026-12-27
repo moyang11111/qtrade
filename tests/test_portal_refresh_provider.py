@@ -484,7 +484,7 @@ def test_history_validation_exposes_only_stable_quality_classification(monkeypat
         __import__("sys").modules,
         "akshare",
         SimpleNamespace(stock_zh_a_hist=lambda **_: Frame(),
-                        stock_zh_a_hist_tx=lambda **_: TencentFrame()),
+                        stock_zh_a_daily=lambda **_: TencentFrame()),
     )
     _, provider = _plan()
     monkeypatch.setattr(provider, "_tdx_target_present", lambda *_: None)
@@ -567,3 +567,20 @@ def test_akshare_transport_rejects_redirect_and_overlarge_or_slow_body(monkeypat
             with pytest.raises(RuntimeError, match=expected):
                 session.send(requests.Request("GET", "https://data.example/fixed").prepare())
     assert all(response.closed for response in response_list)
+
+
+def test_sina_fallback_uses_adjusted_shares_and_validates_date(monkeypatch):
+    import requests
+    monkeypatch.setattr(requests, "get", lambda *a, **k: (_ for _ in ()).throw(ConnectionError()))
+    calls = []
+    def daily(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(empty=False, to_dict=lambda orient: [
+            dict(date=TARGET, open=9, high=11, low=8, close=10, volume=12345)])
+    monkeypatch.setitem(__import__("sys").modules, "akshare", SimpleNamespace(stock_zh_a_daily=daily))
+    _, provider = _plan()
+    assert provider.fetch("600001", TARGET)["rows"][0]["volume"] == 12345
+    assert calls[0]["adjust"] == "qfq"
+    assert calls[0]["symbol"] == "sh600001"
+    with pytest.raises(RuntimeError, match="target_date_missing"):
+        provider._source_rows("sina", "600001", "2026-08-31", "20260828")

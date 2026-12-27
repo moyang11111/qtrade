@@ -3,7 +3,17 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-A 股量化交易框架 + 桌面交易终端：15 种内置策略，支持从数据获取、策略研究、回测验证到实盘模拟的完整工作流，并提供现代 Web/桌面交易界面。
+QTrade 桌面版默认进入因子研究工作区。支持白橙与黑紫主题、收盘行情同步、因子组合评分、每日前十留档与复盘、滚动回测和可选 AI 工作台。项目仍保留策略框架和原模拟盘，默认不启动自动交易。
+
+## Windows 桌面版 1.0.0
+
+- Windows x64 安装包需要另行准备 Python 3.10 以上环境，建议使用 Python 3.12。下载同一版本源码，在源码根目录运行下面的命令。若系统有多个 Python 版本，请将用户环境变量 `QTRADE_PYTHON` 设为安装依赖的 python.exe 完整路径，再启动桌面版。
+- 首次使用需自备数据。可使用已有的完整 QTrade 快照、[配置私有行情仓库](docs/github-market-data.md)，或通过 `QTRADE_BASE_DIR` 接入已有的主板行情底座。只有 CSV 时可用 `QTRADE_DATA_DIR` 指定日线目录做本地研究。安装包不含个人行情库、账户记录或 API 密钥。
+- 评分仅表示相对排名。历史回测受样本覆盖和交易假设影响，不能保证未来收益。详见[因子研究使用说明](docs/factor-studio.md)。
+
+```powershell
+py -3.12 -m pip install ".[data]"
+```
 
 ## 快速开始
 

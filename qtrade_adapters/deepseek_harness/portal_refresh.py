@@ -194,7 +194,7 @@ def _date_text(value: object) -> str | None:
     if not isinstance(value, str) or _DATE_RE.fullmatch(value) is None:
         return None
     try:
-        datetime.strptime(value, "%Y-%m-%d")
+        datetime.fromisoformat(value)
     except ValueError:
         return None
     return value
@@ -325,9 +325,22 @@ def _snapshot_content_hash(
     rows: Mapping[str, Sequence[Mapping[str, Any]]],
     metadata: Sequence[Mapping[str, Any]],
 ) -> str:
-    payload = {"rows": rows, "metadata": list(metadata)}
-    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
+    # Preserve the exact sorted JSON wire format of existing snapshots while
+    # avoiding a second, full-universe JSON string and bytes buffer in memory.
+    def encode(value: object) -> bytes:
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+    digest = hashlib.sha256(b'{"metadata":')
+    digest.update(encode(list(metadata)))
+    digest.update(b',"rows":{')
+    for index, symbol in enumerate(sorted(rows)):
+        if index:
+            digest.update(b",")
+        digest.update(encode(symbol))
+        digest.update(b":")
+        digest.update(encode(rows[symbol]))
+    digest.update(b"}}")
+    return digest.hexdigest()
 
 
 def _manifest_token(
@@ -697,35 +710,39 @@ def _read_database_rows_history(
         )
         if columns != _DB_COLUMNS:
             return None
-        expected = {_market_code(symbol) for symbol in symbols}
+        expected = {_market_code(symbol): symbol for symbol in symbols}
+        # The same trading dates recur across the whole universe. Reuse only
+        # dates validated during this read, never data from a previous file.
+        dates_seen: dict[str, str] = {}
         result = connection.execute(
             "SELECT code,date,open,high,low,close,volume,adjust "
             "FROM daily_bar ORDER BY code,date,adjust"
-        ).fetchall()
+        )
         rows: dict[str, list[dict[str, Any]]] = {symbol: [] for symbol in symbols}
         for code, date, opn, high, low, close, volume, adjust in result:
-            if code not in expected or adjust != "qfq":
+            symbol = expected.get(code)
+            if symbol is None or adjust != "qfq":
                 return None
-            symbol = _normalize_code(code)
-            if symbol is None or symbol not in rows:
+            entries = rows[symbol]
+            if len(entries) >= history_window:
                 return None
-            date_text = _date_text(date)
-            if date_text is None or date_text > target_date:
+            date_text = dates_seen.get(date)
+            if date_text is None:
+                date_text = _date_text(date)
+                if date_text is None or date_text > target_date:
+                    return None
+                dates_seen[date] = date_text
+            if entries and entries[-1]["date"] >= date_text:
                 return None
-            values = (opn, high, low, close, volume)
-            if any(not math.isfinite(float(value)) or float(value) <= 0 for value in values):
+            opn, high, low, close, volume = map(float, (opn, high, low, close, volume))
+            if not (0 < low <= opn <= high < math.inf and low <= close <= high and 0 < volume < math.inf):
                 return None
-            if float(high) < max(float(opn), float(close)) or float(low) > min(float(opn), float(close)):
-                return None
-            rows[symbol].append({
-                "code": str(code), "date": date_text, "open": float(opn), "high": float(high),
-                "low": float(low), "close": float(close), "volume": float(volume), "adjust": "qfq",
+            entries.append({
+                "code": code, "date": date_text, "open": opn, "high": high,
+                "low": low, "close": close, "volume": volume, "adjust": "qfq",
             })
-        for symbol, entries in rows.items():
+        for entries in rows.values():
             if len(entries) != history_window or entries[-1]["date"] != target_date:
-                return None
-            dates = [entry["date"] for entry in entries]
-            if dates != sorted(set(dates)):
                 return None
         return rows
     except (OSError, sqlite3.Error, TypeError, ValueError):

@@ -2,11 +2,12 @@
 
 const fs = require('fs');
 const path = require('path');
-const { app, BrowserWindow, dialog } = require('electron');
+const { app, BrowserWindow, dialog, nativeTheme, ipcMain } = require('electron');
 const {
   assertRuntimeResources,
   findPython,
   resolveDataDirectory,
+  resolveDesktopEnv,
   resolveFactorLibraryFile,
   resolveRuntimePaths,
   startBackend,
@@ -14,6 +15,17 @@ const {
 
 let mainWindow = null;
 let backend = null;
+const startup = new AbortController();
+const { analyze } = require('./ai');
+
+ipcMain.handle('studio:analyze', async (event, config, summary) => {
+  if (!backend || event.sender !== mainWindow?.webContents ||
+      event.senderFrame !== event.sender.mainFrame || event.senderFrame.url !== backend.url + '/') {
+    return { error: '请在 QTrade 工作台内使用模型' };
+  }
+  return analyze(config, summary);
+});
+
 let backendStartupPromise = null;
 let shutdownPromise = null;
 let quitting = false;
@@ -28,6 +40,50 @@ if (isolatedProfile) {
   app.setPath('userData', isolatedProfile);
 }
 
+const themes = {
+  light: { backgroundColor: '#FFFFFF', symbolColor: '#222833' },
+  dark: { backgroundColor: '#101015', symbolColor: '#F3F1FA' },
+};
+const preference = path.join(app.getPath('userData'), 'studio-theme.txt');
+let theme = 'light';
+try {
+  if (fs.readFileSync(preference, 'utf8').trim() === 'dark') theme = 'dark';
+} catch (err) {
+  if (err.code !== 'ENOENT') console.warn('Cannot read theme preference');
+}
+nativeTheme.themeSource = theme;
+
+function overlay() {
+  const { backgroundColor, symbolColor } = themes[theme];
+  return { color: backgroundColor, symbolColor, height: 34 };
+}
+
+ipcMain.handle('studio:theme', (event, value) => {
+  if (!backend || event.sender !== mainWindow?.webContents ||
+      event.senderFrame !== event.sender.mainFrame || event.senderFrame.url !== backend.url + '/' ||
+      (value !== 'light' && value !== 'dark')) return false;
+  theme = value;
+  nativeTheme.themeSource = theme;
+  mainWindow.setBackgroundColor(themes[theme].backgroundColor);
+  if (process.platform === 'win32') mainWindow.setTitleBarOverlay(overlay());
+  try {
+    fs.writeFileSync(preference, theme, 'utf8');
+    return true;
+  } catch {
+    return false;
+  }
+});
+
+const primary = app.requestSingleInstanceLock();
+if (!primary) app.exit(0);
+
+app.on('second-instance', () => {
+  if (quitting || !mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+});
+
 function requestedPort(env) {
   const raw = typeof env.QTRADE_ELECTRON_PORT === 'string'
     ? env.QTRADE_ELECTRON_PORT.trim()
@@ -40,16 +96,21 @@ function requestedPort(env) {
   return port;
 }
 
-function createWindow(url, paths) {
+function createWindow(paths) {
   const icon = fs.existsSync(paths.iconFile) ? paths.iconFile : undefined;
   const window = new BrowserWindow({
+    show: false,
+    ...(process.platform === 'win32' ? {
+      titleBarStyle: 'hidden',
+      titleBarOverlay: overlay(),
+    } : {}),
     width: 1440,
     height: 920,
     minWidth: 760,
     minHeight: 650,
     title: 'QTrade',
     ...(icon ? { icon } : {}),
-    backgroundColor: '#0B111B',
+    backgroundColor: themes[theme].backgroundColor,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       nodeIntegration: false,
@@ -59,16 +120,18 @@ function createWindow(url, paths) {
   });
 
   window.setMenuBarVisibility(false);
-  window.loadURL(url, {
-    extraHeaders: 'pragma: no-cache\ncache-control: no-cache',
-  }).catch((error) => {
-    console.error(`[electron] failed to load QTrade UI: ${error.message}`);
-  });
   window.on('closed', () => {
     if (mainWindow === window) mainWindow = null;
   });
   mainWindow = window;
   return window;
+}
+
+async function loadWorkspace(window) {
+  await window.loadURL(backend.url, {
+    extraHeaders: 'pragma: no-cache\ncache-control: no-cache',
+  });
+  if (!window.isDestroyed() && !window.isVisible() && !window.isMinimized()) window.show();
 }
 
 async function stopBackend() {
@@ -108,20 +171,31 @@ async function bootstrap() {
   });
   assertRuntimeResources(paths);
 
+  const window = createWindow(paths);
+  await window.loadFile(path.join(__dirname, 'startup.html'));
+  if (quitting || window.isDestroyed()) return;
+  window.show();
+
+  const env = packaged && process.platform === 'win32'
+    ? resolveDesktopEnv(process.execPath, process.env)
+    : process.env;
   const userDataPath = app.getPath('userData');
   const dataDir = resolveDataDirectory({
-    env: process.env,
+    env,
     userDataPath,
     packaged,
     paths,
   });
   fs.mkdirSync(dataDir, { recursive: true });
 
-  const python = findPython();
+  const { signal } = startup;
+  const python = await findPython({ env, signal });
   if (quitting) return;
   const startupPromise = startBackend({
     paths,
     python,
+    env,
+    signal,
     cwd: userDataPath,
     dataDir,
     factorLibraryFile: resolveFactorLibraryFile(userDataPath),
@@ -143,10 +217,11 @@ async function bootstrap() {
   }
   backend = startedBackend;
   console.log(`[electron] QTrade backend ready at ${backend.url}`);
-  createWindow(backend.url, paths);
+  if (!window.isDestroyed()) await loadWorkspace(window);
 }
 
-app.whenReady().then(bootstrap).catch(async (error) => {
+if (primary) app.whenReady().then(bootstrap).catch(async (error) => {
+  if (quitting) return;
   console.error('[electron] startup failed:', error && error.stack ? error.stack : error);
   try {
     dialog.showErrorBox('QTrade 启动失败', conciseStartupMessage(error));
@@ -161,6 +236,7 @@ app.on('before-quit', (event) => {
   if (quitting) return;
   event.preventDefault();
   quitting = true;
+  startup.abort();
   stopBackend()
     .catch((error) => console.error(`[electron] backend cleanup failed: ${error.message}`))
     .finally(() => app.quit());
@@ -172,9 +248,7 @@ app.on('window-all-closed', () => {
 
 app.on('activate', () => {
   if (mainWindow === null && backend) {
-    createWindow(backend.url, resolveRuntimePaths({
-      packaged: app.isPackaged,
-      resourcesPath: process.resourcesPath,
-    }));
+    const paths = resolveRuntimePaths({ packaged: app.isPackaged });
+    loadWorkspace(createWindow(paths)).catch(console.error);
   }
 });

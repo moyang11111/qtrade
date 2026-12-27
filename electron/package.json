@@ -5,8 +5,8 @@
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "test": "node --test test/runtime.test.js",
-    "lint": "node --check main.js && node --check preload.js && node --check runtime.js",
+    "test": "node --test test/runtime.test.js test/ai.test.js",
+    "lint": "node --check main.js && node --check preload.js && node --check runtime.js && node --check ai.js",
     "dist:dir": "electron-builder --win dir",
     "dist:win": "electron-builder --win nsis",
     "build": "npm run dist:win"
@@ -24,7 +24,9 @@
     "files": [
       "main.js",
       "runtime.js",
-      "preload.js"
+      "preload.js",
+      "startup.html",
+      "ai.js"
     ],
     "extraResources": [
       {

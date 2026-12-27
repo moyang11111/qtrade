@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'">
+<title>QTrade</title>
+<style>
+body { margin:0; background:white; color:#222833; font:14px "Segoe UI","Microsoft YaHei UI",sans-serif; user-select:none }
+main { position:absolute; inset:0; display:grid; place-content:center; justify-items:center; gap:18px }
+.brand { display:flex; align-items:center; gap:10px; font-size:36px; font-weight:650; letter-spacing:-1.5px }
+.track { width:180px; height:3px; border-radius:2px; background:#ffede3; overflow:hidden }
+.track::after { content:""; display:block; width:45%; height:100%; background:#ff742e; border-radius:inherit; animation:slide 1.4s ease-in-out infinite alternate }
+@keyframes slide { to { transform:translateX(123%) } }
+@media (prefers-reduced-motion:reduce) { .track::after { animation:none; width:100% } }
+small { font-size:13px; color:#697381 }
+@media (prefers-color-scheme: dark) {
+  :root { color-scheme:dark; --frame:#101015; --text:#f3f1fa }
+  body { background:var(--frame); color:var(--text) }
+  svg path:first-child { stroke:#ad87ff }
+  svg path:last-child { fill:var(--text) }
+  .track { background:#32244c }
+  .track::after { background:#ad87ff }
+  small { color:#b0aec3 }
+}
+</style>
+</head>
+<body>
+<main role="status">
+  <div class="brand"><svg viewBox="0 0 40 40" width="50" height="50" fill="none" aria-hidden="true">
+    <path d="M32 19A13 13 0 1 0 19 32" stroke="#ff742e" stroke-width="7.5" stroke-linecap="round"/>
+    <path d="m19 22 6-6 13 15-6 6z" fill="#202430"/>
+  </svg>QTrade</div>
+  <div class="track"></div>
+  <small>正在启动行情与因子研究…</small>
+</main>
+</body>
+</html>

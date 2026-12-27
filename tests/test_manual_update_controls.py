@@ -482,6 +482,45 @@ def test_manual_controller_resolver_error_is_safe(tmp_path):
     assert "private path" not in json.dumps(result)
 
 
+def test_controller_follows_scheduled_progress_after_manual_run(tmp_path):
+    now = dt.datetime(2026, 8, 28, 18, 31)
+    controller, path, _ = _controller(tmp_path, None, now)
+    controller._snapshot.update(state="success", trade_date="2026-08-27", finished_at="2026-08-27T19:00:00")
+    _write_status(path, now.date(), "running", "pipeline_running")
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["cloud_progress"] = {"phase": "downloading", "completed": 3, "total": 10, "url": "private"}
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    status = server._safe_manual_update_payload(controller.status())
+    assert status["state"] == "running" and status["elapsed_seconds"] == 60
+    assert status["cloud_progress"] == {"phase": "downloading", "completed": 3, "total": 10}
+    assert "private" not in json.dumps(status)
+    _write_status(path, now.date(), "success")
+    assert controller.status()["trade_date"] == "2026-08-28"
+    assert controller.status()["state"] == "success"
+
+
+def test_status_allows_retry_after_crash_without_mutating_disk(tmp_path, monkeypatch):
+    now = dt.datetime(2026, 8, 28, 19, 30)
+    controller, path, lock = _controller(tmp_path, None, now)
+    _write_status(path, now.date(), "running", "pipeline_running")
+    original = path.read_bytes()
+    assert controller.status()["reason"] == "stale_running"
+    assert path.read_bytes() == original
+    lock.write_text("pid=12345\n", encoding="ascii")
+    monkeypatch.setattr(update_runtime, "_pid_is_alive", lambda pid: pid == 12345)
+    assert controller.status()["state"] == "running"
+    assert path.read_bytes() == original and lock.is_file()
+
+
+@pytest.mark.parametrize("phase,done,total", [
+    ("downloading", 11, 10), ("downloading", True, 10), ("downloading", 5, 0),
+    ("downloading", 0, 2 ** 31), ("unknown", 0, 0), ("verifying", 1, 1),
+])
+def test_invalid_cloud_progress_is_not_forwarded(phase, done, total):
+    payload = {"cloud_progress": {"phase": phase, "completed": done, "total": total}}
+    assert server._safe_manual_update_payload(payload)["cloud_progress"] is None
+
+
 def test_manual_status_reader_is_a_safe_whitelist(tmp_path):
     path = tmp_path / "status.json"
     path.write_text(
@@ -806,6 +845,11 @@ def test_manual_update_dom_flow_uses_fixed_payload_and_safe_states():
         const manualStatuses = [
           { state: 'idle', trade_date: '2026-08-28', reason: 'before_cutoff', outputs: {} },
           { state: 'accepted', trade_date: '2026-08-28', reason: 'accepted', outputs: {} },
+          { state: 'running', trade_date: '2026-08-28', reason: 'running', cloud_configured: true,
+            cloud_progress: { phase: 'downloading', completed: 524288, total: 1048576 } },
+          null,
+          { state: 'running', trade_date: '2026-08-28', reason: 'running',
+            cloud_progress: { phase: 'verifying', completed: 0, total: 0 } },
           { state: 'running', trade_date: '2026-08-28', reason: 'pipeline_running', heartbeat_at: new Date().toISOString(), outputs: {},
             current_complete_date: '2026-08-27', current_portal_date: '2026-08-27',
             pipeline_progress: { completed: 0, total: 4, current: 'portal' },
@@ -814,6 +858,8 @@ def test_manual_update_dom_flow_uses_fixed_payload_and_safe_states():
             pipeline_progress: { completed: 1, total: 4, current: 'factors' },
             stock_progress: { completed: 1200, total: 3617, failed: 0, pending: 2417 } },
           { state: 'success', trade_date: '2026-08-28', reason: 'completed',
+            stock_progress: { completed: 1891, total: 1893, failed: 0, pending: 0 },
+            data_quality: { excluded: 2 },
             finished_at: '2026-08-28T18:31:00',
             outputs: { portal: true, factors: true, decision: true, sync: true } },
         ];
@@ -839,6 +885,7 @@ def test_manual_update_dom_flow_uses_fixed_payload_and_safe_states():
               ? 0
               : Math.min(manualStatusIndex + 1, manualStatuses.length - 1);
             manualStatusIndex += 1;
+            if (!manualStatuses[index]) throw new Error('offline');
             return response(manualStatuses[index]);
           }
           throw new Error(`unexpected URL ${url}`);
@@ -868,6 +915,16 @@ def test_manual_update_dom_flow_uses_fixed_payload_and_safe_states():
           assert.match(elements.manualUpdateStatus.textContent, /已接收/);
           assert.equal(elements.manualUpdateButton.disabled, true);
           await runTimer();
+          assert.equal(elements.manualUpdateFetchProgressBar.value, 50);
+          assert.match(elements.manualUpdateFetchProgressText.textContent, /下载云端快照.*50%/);
+          assert.match(elements.manualUpdateHint.textContent, /优先读取/);
+          await runTimer();
+          assert.match(elements.manualUpdateStatus.textContent, /保留上次进度/);
+          assert.equal(elements.manualUpdateFetchProgressBar.value, 50);
+          assert.equal(elements.manualUpdateButton.disabled, true);
+          await runTimer();
+          assert.match(elements.manualUpdateFetchProgressText.textContent, /正在校验/);
+          await runTimer();
           assert.match(elements.manualUpdateStatus.textContent, /更新中/);
           assert.equal(elements.currentCompleteDate.textContent, '2026-08-27');
           assert.equal(elements.currentPortalDate.textContent, '2026-08-27');
@@ -883,6 +940,8 @@ def test_manual_update_dom_flow_uses_fixed_payload_and_safe_states():
           await runTimer();
           assert.match(elements.manualUpdateStatus.textContent, /已成功/);
           assert.match(elements.manualUpdateFetchProgressText.textContent, /全部更新成功/);
+          assert.equal(elements.manualUpdateFetchProgressBar.value, 100);
+          assert.match(elements.manualUpdateFetchProgressText.textContent, /可用 1891.*排除 2/);
           assert.equal(elements.manualUpdateButton.disabled, false);
           assert.equal(outputNodes.every(node => node.textContent.includes('已完成')), true);
           const manualCalls = calls.filter(call => call.url.startsWith('/api/update/run'));
